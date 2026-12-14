@@ -1,14 +1,18 @@
 import { Plugin } from "@opencode/plugin"
 import { Tool } from "@opencode/plugin/effect"
+import { createHash, randomUUID } from "node:crypto"
 import { realpathSync } from "node:fs"
 import { isAbsolute, relative, resolve, sep } from "node:path"
-import { type CleanupResult, type OutcomeEvent, Plans, type StartResult } from "./rpc.ts"
 import {
-  type BlockerCheckRef, type BlockerKind, type Checkout, CleanupJournalError, type Index, MAX_CLEANUP_RETRIES,
-  Store, assertCheckout, checkout, now, record, text,
+  type CleanupResult, type DeleteConfirmResult, type DeletePrepareResult, type OutcomeEvent, Plans,
+  type SettingsSetResult, type SettingsState, type StartResult,
+} from "./rpc.ts"
+import {
+  type BlockerCheckRef, type BlockerKind, type Checkout, CleanupJournalError, type CleanupOptions, type Index,
+  MAX_CLEANUP_RETRIES, Store, assertCheckout, assertScope, checkout, now, record, text,
 } from "./store.ts"
 import {
-  awaitDecision, awaitInput, canContinueInSession, checked, completePlan, finalVerified, handoffBlocked,
+  awaitDecision, awaitInput, beginCleanup, canContinueInSession, checked, completePlan, finalVerified, handoffBlocked,
   hasDecisionBlocker, initialize, interruptPlan, invalidateChecks, isCompleted, nativeTodos, parseTodos,
   pausePlan, recordCleanupFailure, resume, updateTodos,
 } from "./workflow.ts"
@@ -39,6 +43,7 @@ type Run = {
   plan: ReturnType<Store["readPlan"]>
   release: () => Promise<void>
   index?: Index
+  indexHash: string | null
   restored: boolean
   stopping: boolean
   pauseRequested: boolean
@@ -68,6 +73,22 @@ type SessionMode =
 
 const marker = "local.plan-manager"
 const checkPrefix = "# plan-check\n"
+const DELETE_TOKEN_TTL_MS = 5 * 60 * 1000
+const MAX_PENDING_DELETES = 64
+
+type PendingDelete = {
+  token: string
+  createdAt: number
+  name: string
+  project: string
+  worktree: string
+  status: "completed" | "cleanup"
+  lastSessionID: string
+  planHash: string
+  indexHash: string
+  planPresent: boolean
+  currentPlanHash?: string
+}
 const readers = new Set(["read", "grep", "glob", "file_diff", "skill", "question"])
 const editors = new Set(["edit", "write", "patch", "apply_patch"])
 
@@ -86,7 +107,27 @@ After all tasks complete, rerun all applicable project tests, lint and build/typ
 plan_checkpoint with action finish, and finish the turn normally. The server will finalize the plan after the turn succeeds.
 Never commit, push, change checkout, start background processes or subagents, or modify the plan or index.`
 
-const message = (error: unknown) => error instanceof Error ? error.message : String(error)
+const message = (error: unknown): string => {
+  if (error instanceof Error) {
+    if (error.message) return error.message
+    if (record(error) && typeof error._tag === "string") return error._tag
+    if (error.cause !== undefined) return message(error.cause)
+    return error.name || "Unknown error"
+  }
+  if (record(error)) {
+    if (typeof error.message === "string" && error.message) return error.message
+    if (typeof error._tag === "string") return error._tag
+  }
+  return String(error)
+}
+
+function isSessionNotFound(error: unknown): boolean {
+  if (!record(error)) return false
+  const tag = typeof error._tag === "string" ? error._tag : typeof error.name === "string" ? error.name : undefined
+  if (tag === "SessionNotFoundError" || tag === "Session.NotFoundError" || error.status === 404) return true
+  if (record(error.cause) && isSessionNotFound(error.cause)) return true
+  return false
+}
 const reject = (error: unknown) => new Tool.Error({ message: message(error) })
 const within = (root: string, candidate: string) => {
   const path = relative(root, candidate)
@@ -187,22 +228,107 @@ function inactiveMessage(index: Index) {
   return "Plan is owned by another session or recovering. Use /implement to inspect or resume."
 }
 
+const settingsLocks = new Map<string, Promise<void>>()
+
+async function withSettingsLock<T>(project: string, fn: () => Promise<T>): Promise<T> {
+  const prev = settingsLocks.get(project) ?? Promise.resolve()
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const tail = prev.then(() => gate, () => gate)
+  settingsLocks.set(project, tail)
+  await prev.catch(() => {})
+  try {
+    return await fn()
+  } finally {
+    release()
+    if (settingsLocks.get(project) === tail) settingsLocks.delete(project)
+  }
+}
+
+function bindingScopeMatches(binding: SessionBinding, index: Index) {
+  return !binding.checkout ||
+    (binding.checkout.project === index.project && binding.checkout.worktree === index.worktree)
+}
+
 type SetupContext = Parameters<Parameters<typeof Plugin.define>[0]["setup"]>[0]
 
 export async function setupPlanManager(ctx: SetupContext) {
-  const { plansDirectory, indexesDirectory, autoCleanup = true } = ctx.options
+  const { plansDirectory, indexesDirectory, autoCleanup: configuredAutoCleanup } = ctx.options
   const storagePath = (value: unknown, option: string) => {
     if (value === undefined) return
     if (typeof value !== "string" || !isAbsolute(value)) throw new Error(`${option} must be an absolute path`)
     return resolve(value)
   }
-  if (typeof autoCleanup !== "boolean") throw new Error("autoCleanup must be a boolean")
+  if (configuredAutoCleanup !== undefined && typeof configuredAutoCleanup !== "boolean") {
+    throw new Error("autoCleanup must be a boolean")
+  }
+  const fallbackAutoCleanup = configuredAutoCleanup ?? false
+  const fallbackSource: "config" | "default" = configuredAutoCleanup !== undefined ? "config" : "default"
+
+  function projectSettingKey(project: string) {
+    return `project:autoCleanup:${createHash("sha256").update(project).digest("hex")}`
+  }
+
+  function buildSettingsState(project: string, stored: boolean | undefined): SettingsState {
+    const configPart = configuredAutoCleanup !== undefined ? { configAutoCleanup: configuredAutoCleanup } : {}
+    if (typeof stored === "boolean") {
+      return {
+        project,
+        autoCleanup: stored,
+        source: "tui",
+        ...configPart,
+        fallbackAutoCleanup,
+        fallbackSource,
+      }
+    }
+    return {
+      project,
+      autoCleanup: fallbackAutoCleanup,
+      source: fallbackSource,
+      ...configPart,
+      fallbackAutoCleanup,
+      fallbackSource,
+    }
+  }
+
+  async function readProjectSettings(project: string): Promise<SettingsState> {
+    const raw = await ctx.storage.get(projectSettingKey(project))
+    if (raw !== undefined && typeof raw !== "boolean") {
+      throw new Error("Stored autoCleanup setting is invalid")
+    }
+    return buildSettingsState(project, raw)
+  }
+
+  async function resolveAutoCleanupForSettle(project: string): Promise<{ autoCleanup: boolean; warning?: string }> {
+    try {
+      const settings = await readProjectSettings(project)
+      return { autoCleanup: settings.autoCleanup }
+    } catch (error) {
+      return {
+        autoCleanup: false,
+        warning: `Could not read project autoCleanup setting (${message(error)}); kept the plan and TODO index as completed.`,
+      }
+    }
+  }
   const store = new Store(storagePath(plansDirectory, "plansDirectory"), storagePath(indexesDirectory, "indexesDirectory"))
   const active = new Map<string, Run>()
+  const pendingDeletes = new Map<string, PendingDelete>()
   const internalPrompts = new Set<string>()
   const controller = new AbortController()
   let nextRunID = 1
   let closing = false
+
+  function prunePendingDeletes() {
+    const cutoff = Date.now() - DELETE_TOKEN_TTL_MS
+    for (const [token, entry] of pendingDeletes) {
+      if (entry.createdAt < cutoff) pendingDeletes.delete(token)
+    }
+    while (pendingDeletes.size > MAX_PENDING_DELETES) {
+      const oldest = pendingDeletes.keys().next().value
+      if (!oldest) break
+      pendingDeletes.delete(oldest)
+    }
+  }
 
   function notifyIdle(run: Run) {
     if (run.calls.size || run.todoBusy) return
@@ -222,10 +348,11 @@ export async function setupPlanManager(ctx: SetupContext) {
     })
   }
 
-  function persist(run: Run, index: Index): string {
+  function persist(run: Run, index: Index, expectedHash: string | null = run.indexHash): string {
     try {
-      const savedHash = store.save(run.name, index)
+      const savedHash = store.save(run.name, index, expectedHash)
       run.index = index
+      run.indexHash = savedHash
       return savedHash
     } catch (error) {
       run.fault = message(error)
@@ -251,15 +378,74 @@ export async function setupPlanManager(ctx: SetupContext) {
     })
   }
 
-  async function syncCompletedMetadata(sessionID: string, plan: string, planHash: string, completedAt: string) {
-    await updateSessionBinding(sessionID, {
-      version: 1,
-      plan,
-      planHash,
-      state: "completed",
-      completedSessionID: sessionID,
-      completedAt,
+  async function writeCompletedMetadata(
+    sessionID: string,
+    existingMetadata: Record<string, unknown> | undefined,
+    plan: string,
+    planHash: string,
+    completedAt: string,
+    savedCheckout?: Checkout,
+  ) {
+    await ctx.session.update({
+      sessionID,
+      metadata: {
+        ...(existingMetadata ?? {}),
+        [marker]: {
+          version: 1,
+          plan,
+          planHash,
+          state: "completed",
+          completedSessionID: sessionID,
+          completedAt,
+          ...(savedCheckout ? { checkout: savedCheckout } : {}),
+        } satisfies SessionBinding,
+      },
     })
+  }
+
+  async function syncCompletedMetadata(
+    sessionID: string,
+    plan: string,
+    planHash: string,
+    completedAt: string,
+    savedCheckout: Checkout,
+  ) {
+    const session = await ctx.session.get({ sessionID })
+    const parsed = parseBinding(session.metadata?.[marker])
+    if (parsed.kind === "binding") {
+      const scopeMatches = !parsed.binding.checkout ||
+        (parsed.binding.checkout.project === savedCheckout.project &&
+          parsed.binding.checkout.worktree === savedCheckout.worktree)
+      if (!scopeMatches || parsed.binding.plan !== plan || parsed.binding.planHash !== planHash) {
+        throw new CleanupJournalError("Session binding does not match this plan; completion metadata sync stopped")
+      }
+      if (parsed.binding.state === "completed" && parsed.binding.completedSessionID === sessionID) {
+        return
+      }
+      if (parsed.binding.state !== "managed") {
+        throw new CleanupJournalError(
+          `Session binding is in state "${parsed.binding.state}" instead of "managed"; completion metadata sync stopped`,
+        )
+      }
+      await writeCompletedMetadata(
+        sessionID,
+        session.metadata,
+        plan,
+        planHash,
+        completedAt,
+        parsed.binding.checkout ?? savedCheckout,
+      )
+      return
+    }
+    if (parsed.kind === "legacy") {
+      const lookup = store.findByLastSession(sessionID)
+      if (lookup.status === "unique" && lookup.name === plan && lookup.index.planHash === planHash) {
+        await writeCompletedMetadata(sessionID, session.metadata, plan, planHash, completedAt, savedCheckout)
+        return
+      }
+      throw new CleanupJournalError("Legacy session binding does not match this plan; completion metadata sync stopped")
+    }
+    throw new CleanupJournalError("Session does not belong to this plan; completion metadata sync stopped")
   }
 
   async function supersedeSessionIfManaged(sessionID: string, plan: string, planHash: string, initialized: boolean) {
@@ -294,11 +480,14 @@ export async function setupPlanManager(ctx: SetupContext) {
     try {
       session = await ctx.session.get({ sessionID: index.lastSessionID })
     } catch (error) {
-      if (record(error) && (error._tag === "SessionNotFoundError" || error.status === 404)) return
+      if (isSessionNotFound(error)) return
       throw error
     }
     const parsed = parseBinding(session.metadata?.[marker])
     if (parsed.kind === "binding") {
+      if (!bindingScopeMatches(parsed.binding, index)) {
+        throw new CleanupJournalError("Cleanup journal session binding worktree does not match this plan; cleanup stopped")
+      }
       if (parsed.binding.state === "completed" &&
         parsed.binding.completedSessionID === index.lastSessionID &&
         parsed.binding.plan === name &&
@@ -308,7 +497,14 @@ export async function setupPlanManager(ctx: SetupContext) {
       if (parsed.binding.state === "managed" &&
         parsed.binding.plan === name &&
         parsed.binding.planHash === index.planHash) {
-        await syncCompletedMetadata(index.lastSessionID, name, index.planHash, index.updatedAt)
+        await writeCompletedMetadata(
+          index.lastSessionID,
+          session.metadata,
+          name,
+          index.planHash,
+          index.updatedAt,
+          parsed.binding.checkout ?? { project: index.project, worktree: index.worktree, branch: index.branch },
+        )
         return
       }
       throw new CleanupJournalError("Cleanup journal session binding does not match this plan; cleanup stopped")
@@ -316,7 +512,14 @@ export async function setupPlanManager(ctx: SetupContext) {
     if (parsed.kind === "legacy") {
       const lookup = store.findByLastSession(index.lastSessionID)
       if (lookup.status === "unique" && lookup.name === name && lookup.index.planHash === index.planHash) {
-        await syncCompletedMetadata(index.lastSessionID, name, index.planHash, index.updatedAt)
+        await writeCompletedMetadata(
+          index.lastSessionID,
+          session.metadata,
+          name,
+          index.planHash,
+          index.updatedAt,
+          { project: index.project, worktree: index.worktree, branch: index.branch },
+        )
         return
       }
       throw new CleanupJournalError("Cleanup journal legacy session binding does not match this plan; cleanup stopped")
@@ -372,9 +575,19 @@ export async function setupPlanManager(ctx: SetupContext) {
       if (index.planHash !== binding.planHash) {
         return { kind: "protected", reason: "Cannot confirm plan state: saved plan hash does not match this session." }
       }
+      if (!bindingScopeMatches(binding, index)) {
+        return { kind: "protected", reason: "Cannot confirm plan state: session metadata worktree does not match the saved index." }
+      }
       if (isCompleted(index)) {
         if (index.lastSessionID === sessionID) {
-          await syncCompletedMetadata(sessionID, binding.plan, binding.planHash, index.updatedAt).catch(console.error)
+          await writeCompletedMetadata(
+            sessionID,
+            session.metadata,
+            binding.plan,
+            binding.planHash,
+            index.updatedAt,
+            binding.checkout ?? { project: index.project, worktree: index.worktree, branch: index.branch },
+          ).catch(console.error)
           return { kind: "released", plan: binding.plan }
         }
         return { kind: "protected", reason: "This plan was completed in another session; this session remains protected." }
@@ -393,7 +606,14 @@ export async function setupPlanManager(ctx: SetupContext) {
       return { kind: "protected", reason: "Cannot confirm plan completion state for this session without a verified index." }
     }
     if (isCompleted(lookup.index) && lookup.index.lastSessionID === sessionID) {
-      await syncCompletedMetadata(sessionID, lookup.name, lookup.index.planHash, lookup.index.updatedAt).catch(console.error)
+      await writeCompletedMetadata(
+        sessionID,
+        session.metadata,
+        lookup.name,
+        lookup.index.planHash,
+        lookup.index.updatedAt,
+        { project: lookup.index.project, worktree: lookup.index.worktree, branch: lookup.index.branch },
+      ).catch(console.error)
       return { kind: "released", plan: lookup.name }
     }
     return { kind: "managed_inactive", plan: lookup.name, planHash: lookup.index.planHash, index: lookup.index }
@@ -410,7 +630,9 @@ export async function setupPlanManager(ctx: SetupContext) {
     let run: Run | undefined
     try {
       const current = checkout(ctx.location.directory)
-      const saved = store.load(planName)
+      const loaded = store.loadWithHash(planName)
+      const saved = loaded?.index
+      const savedHash = loaded?.hash ?? null
       const plan = store.readPlan(planName)
       if (!plan.content.trim()) throw new Error("The plan is empty")
       if (plan.hash !== expectedHash) {
@@ -447,6 +669,7 @@ export async function setupPlanManager(ctx: SetupContext) {
         plan,
         release,
         index: nextIndex,
+        indexHash: savedHash,
         restored: Boolean(saved) && opts?.initialized !== false,
         stopping: false,
         pauseRequested: false,
@@ -901,7 +1124,517 @@ export async function setupPlanManager(ctx: SetupContext) {
         throw rpc.error("unavailable", message(error), { message: message(error) })
       }
     },
+    async settingsGet(_input, rpc): Promise<SettingsState> {
+      try {
+        const { project } = checkout(ctx.location.directory)
+        return await readProjectSettings(project)
+      } catch (error) {
+        throw rpc.error("unavailable", message(error), { message: message(error) })
+      }
+    },
+    async settingsSet(input, rpc): Promise<SettingsSetResult> {
+      try {
+        if (!record(input) || (input.mode !== "enable" && input.mode !== "disable" && input.mode !== "reset")) {
+          throw new Error("Invalid settings mode")
+        }
+        if (input.confirmEnable !== undefined && typeof input.confirmEnable !== "boolean") {
+          throw new Error("confirmEnable must be a boolean")
+        }
+        if (input.expectedProject !== undefined && !text(input.expectedProject)) {
+          throw new Error("expectedProject must be a non-empty string")
+        }
+        const { project } = checkout(ctx.location.directory)
+        if (input.expectedProject !== undefined && input.expectedProject !== project) {
+          throw new Error(
+            `Project changed from ${input.expectedProject} to ${project}. Reopen /plan-settings to review the current project.`,
+          )
+        }
+        const key = projectSettingKey(project)
+        const confirmEnable = input.confirmEnable === true
+
+        return await withSettingsLock(project, async () => {
+          const currentProject = checkout(ctx.location.directory).project
+          if (currentProject !== project) {
+            throw new Error(
+              `Project changed from ${project} to ${currentProject}. Reopen /plan-settings to review the current project.`,
+            )
+          }
+          if (input.mode === "disable") {
+            await ctx.storage.set(key, false)
+            return { updated: true, settings: await readProjectSettings(project) }
+          }
+
+          if (input.mode === "enable") {
+            if (!confirmEnable) {
+              const current = await readProjectSettings(project)
+              if (!current.autoCleanup) {
+                return { updated: false, needsConfirmation: true, settings: current }
+              }
+            }
+            await ctx.storage.set(key, true)
+            return { updated: true, settings: await readProjectSettings(project) }
+          }
+
+          // mode === "reset"
+          if (fallbackAutoCleanup && !confirmEnable) {
+            const current = await readProjectSettings(project)
+            if (!current.autoCleanup) {
+              return { updated: false, needsConfirmation: true, settings: current }
+            }
+          }
+          await ctx.storage.remove(key)
+          return { updated: true, settings: await readProjectSettings(project) }
+        })
+      } catch (error) {
+        throw rpc.error("unavailable", message(error), { message: message(error) })
+      }
+    },
+    async deletePrepare(input, rpc): Promise<DeletePrepareResult> {
+      try {
+        if (!record(input) || !text(input.name)) throw new Error("Select a plan")
+        const expectedSessionID = input.expectedSessionID === undefined ? undefined :
+          text(input.expectedSessionID) ? input.expectedSessionID : undefined
+        const expectedPlanHash = input.expectedPlanHash === undefined ? undefined :
+          text(input.expectedPlanHash) ? input.expectedPlanHash : undefined
+        return prepareDelete(input.name, { expectedSessionID, expectedPlanHash })
+      } catch (error) {
+        throw rpc.error("unavailable", message(error), { message: message(error) })
+      }
+    },
+    async deleteConfirm(input, rpc): Promise<DeleteConfirmResult> {
+      try {
+        if (!record(input) || !text(input.token)) throw new Error("Missing delete confirmation token")
+        return await confirmDelete(input.token)
+      } catch (error) {
+        throw rpc.error("unavailable", message(error), { message: message(error) })
+      }
+    },
+    async deleteCancel(input, rpc) {
+      try {
+        if (!record(input) || !text(input.token)) throw new Error("Missing delete confirmation token")
+        prunePendingDeletes()
+        return { cancelled: pendingDeletes.delete(input.token) }
+      } catch (error) {
+        throw rpc.error("unavailable", message(error), { message: message(error) })
+      }
+    },
   })
+
+  function prepareDelete(
+    name: string,
+    expected?: { expectedSessionID?: string; expectedPlanHash?: string },
+  ): DeletePrepareResult {
+    if (closing) throw new Error("Plan Manager is unloading")
+    prunePendingDeletes()
+    const probe = store.inspectRetained(name)
+    if (probe.index.state === "missing" && probe.plan.state === "missing") {
+      return {
+        status: "already_removed",
+        name,
+        files: [],
+        planPath: probe.planPath,
+        indexPath: probe.indexPath,
+        planPresent: false,
+        message: "Both the plan and TODO index have already been removed.",
+      }
+    }
+    if (probe.index.state === "error") {
+      return {
+        status: "blocked",
+        name,
+        files: [],
+        planPath: probe.planPath,
+        indexPath: probe.indexPath,
+        message: probe.index.message,
+      }
+    }
+    if (probe.plan.state === "error") {
+      return {
+        status: "blocked",
+        name,
+        files: [],
+        planPath: probe.planPath,
+        indexPath: probe.indexPath,
+        message: probe.plan.message,
+      }
+    }
+    if (probe.index.state === "missing") {
+      return {
+        status: "blocked",
+        name,
+        files: [],
+        planPath: probe.planPath,
+        indexPath: probe.indexPath,
+        planPresent: true,
+        message: "No verified completed index found for this plan; cannot delete.",
+      }
+    }
+    const { index, hash: indexHash } = probe.index
+    if (
+      (expected?.expectedSessionID && index.lastSessionID !== expected.expectedSessionID) ||
+      (expected?.expectedPlanHash && index.planHash !== expected.expectedPlanHash)
+    ) {
+      return {
+        status: "blocked",
+        name,
+        files: [],
+        reselectRequired: true,
+        message: "This plan now belongs to a different implementation run. Select it again in /plan-delete.",
+      }
+    }
+    if (index.status !== "completed" && index.status !== "cleanup") {
+      return {
+        status: "blocked",
+        name,
+        files: [],
+        message: `Cannot delete plan in status "${index.status}". Only completed plans or pending cleanups can be deleted.`,
+      }
+    }
+    const current = checkout(ctx.location.directory)
+    try {
+      assertScope(index, current)
+    } catch (error) {
+      return {
+        status: "blocked",
+        name,
+        files: [],
+        message: message(error),
+      }
+    }
+    const planPresent = probe.plan.state === "present"
+    const files = planPresent ? [probe.planPath, probe.indexPath] : [probe.indexPath]
+    const retriesRemaining = Math.max(0, MAX_CLEANUP_RETRIES - index.cleanupRetries)
+    if (index.status === "cleanup" && retriesRemaining <= 0) {
+      return {
+        status: "blocked",
+        name,
+        mode: "cleanup",
+        files,
+        planPath: probe.planPath,
+        indexPath: probe.indexPath,
+        planPresent,
+        retriesUsed: index.cleanupRetries,
+        retriesRemaining: 0,
+        ...(index.cleanupError ? { lastError: index.cleanupError } : {}),
+        sessionID: index.lastSessionID,
+        message: `Cleanup retry limit (${MAX_CLEANUP_RETRIES}) reached. Verify and remove the remaining files manually.`,
+      }
+    }
+    const currentPlanHash = probe.plan.state === "present" ? probe.plan.hash : undefined
+    const planModified = planPresent && currentPlanHash !== index.planHash
+    const token = randomUUID()
+    pendingDeletes.set(token, {
+      token,
+      createdAt: Date.now(),
+      name,
+      project: index.project,
+      worktree: index.worktree,
+      status: index.status,
+      lastSessionID: index.lastSessionID,
+      planHash: index.planHash,
+      indexHash,
+      planPresent,
+      currentPlanHash,
+    })
+    const summaryMsg = planModified
+      ? "The Markdown plan was edited after completion. Confirming will permanently delete the edited Markdown and TODO index."
+      : planPresent
+        ? "Confirming will permanently delete the Markdown plan and TODO index."
+        : "The Markdown plan is already absent. Confirming will permanently delete the remaining TODO index."
+    return {
+      status: "ready",
+      name,
+      token,
+      mode: index.status,
+      files,
+      planPath: probe.planPath,
+      indexPath: probe.indexPath,
+      planPresent,
+      planModified,
+      retriesUsed: index.cleanupRetries,
+      retriesRemaining,
+      ...(index.cleanupError ? { lastError: index.cleanupError } : {}),
+      sessionID: index.lastSessionID,
+      message: summaryMsg,
+    }
+  }
+
+  async function confirmDelete(token: string): Promise<DeleteConfirmResult> {
+    if (closing) throw new Error("Plan Manager is unloading")
+    prunePendingDeletes()
+    const pending = pendingDeletes.get(token)
+    pendingDeletes.delete(token)
+    if (!pending) {
+      return {
+        status: "blocked",
+        reselectRequired: true,
+        message: "Delete confirmation is invalid or expired. Select the plan again in /plan-delete.",
+      }
+    }
+    const current = checkout(ctx.location.directory)
+    try {
+      assertScope({ project: pending.project, worktree: pending.worktree, branch: null }, current)
+    } catch (error) {
+      return { status: "blocked", name: pending.name, message: message(error) }
+    }
+    const release = await store.lock(pending.name)
+    try {
+      const verifySnapshot = () => {
+        const probe = store.inspectRetained(pending.name)
+        if (probe.index.state === "missing" && probe.plan.state === "missing") {
+          return {
+            kind: "done" as const,
+            result: {
+              status: "already_removed",
+              name: pending.name,
+              message: "Both the plan and TODO index have already been removed.",
+            } satisfies DeleteConfirmResult,
+          }
+        }
+        if (probe.index.state === "error") {
+          return {
+            kind: "done" as const,
+            result: {
+              status: "blocked",
+              name: pending.name,
+              message: probe.index.message,
+            } satisfies DeleteConfirmResult,
+          }
+        }
+        if (probe.plan.state === "error") {
+          return {
+            kind: "done" as const,
+            result: {
+              status: "blocked",
+              name: pending.name,
+              message: probe.plan.message,
+            } satisfies DeleteConfirmResult,
+          }
+        }
+        if (probe.index.state === "missing") {
+          return {
+            kind: "done" as const,
+            result: {
+              status: "blocked",
+              name: pending.name,
+              message: "No verified completed index found for this plan; cannot delete.",
+            } satisfies DeleteConfirmResult,
+          }
+        }
+        const { index, hash: indexHash } = probe.index
+        try {
+          assertScope(index, checkout(ctx.location.directory))
+        } catch (error) {
+          return {
+            kind: "done" as const,
+            result: { status: "blocked", name: pending.name, message: message(error) } satisfies DeleteConfirmResult,
+          }
+        }
+        if (index.lastSessionID !== pending.lastSessionID || index.planHash !== pending.planHash) {
+          return {
+            kind: "done" as const,
+            result: {
+              status: "blocked",
+              name: pending.name,
+              reselectRequired: true,
+              message: "This plan now belongs to a different implementation run. Select it again in /plan-delete.",
+            } satisfies DeleteConfirmResult,
+          }
+        }
+        if (index.status !== "completed" && index.status !== "cleanup") {
+          return {
+            kind: "done" as const,
+            result: {
+              status: "blocked",
+              name: pending.name,
+              message: `Cannot delete plan in status "${index.status}".`,
+            } satisfies DeleteConfirmResult,
+          }
+        }
+        const planPresent = probe.plan.state === "present"
+        const remainingFiles = planPresent ? [probe.planPath, probe.indexPath] : [probe.indexPath]
+        if (index.status === "cleanup" && index.cleanupRetries >= MAX_CLEANUP_RETRIES) {
+          return {
+            kind: "done" as const,
+            result: {
+              status: "blocked",
+              name: pending.name,
+              retriesRemaining: 0,
+              remainingFiles,
+              message: `Cleanup retry limit (${MAX_CLEANUP_RETRIES}) reached. Verify and remove the remaining files manually.`,
+            } satisfies DeleteConfirmResult,
+          }
+        }
+        const currentPlanHash = probe.plan.state === "present" ? probe.plan.hash : undefined
+        const unchanged = index.status === pending.status &&
+          indexHash === pending.indexHash &&
+          planPresent === pending.planPresent &&
+          currentPlanHash === pending.currentPlanHash
+        if (!unchanged) {
+          const updatedPreview = prepareDelete(pending.name, {
+            expectedSessionID: pending.lastSessionID,
+            expectedPlanHash: pending.planHash,
+          })
+          return {
+            kind: "done" as const,
+            result: {
+              status: "changed",
+              name: pending.name,
+              message: "Files changed after review. Review and confirm the updated details before deleting.",
+              updatedPreview,
+            } satisfies DeleteConfirmResult,
+          }
+        }
+        return {
+          kind: "match" as const,
+          probe,
+          index,
+          indexHash,
+          planPresent,
+          currentPlanHash,
+          remainingFiles,
+        }
+      }
+
+      const first = verifySnapshot()
+      if (first.kind === "done") return first.result
+
+      try {
+        await ensureCompletedMetadataSynced(pending.name, first.index)
+      } catch (error) {
+        const errMsg = message(error)
+        const suspicious = error instanceof CleanupJournalError ? errMsg : undefined
+        if (suspicious) {
+          return {
+            status: "blocked",
+            name: pending.name,
+            remainingFiles: first.remainingFiles,
+            suspicious,
+            message: `Delete stopped: ${errMsg}`,
+          }
+        }
+        if (first.index.status === "completed") {
+          return {
+            status: "failed",
+            name: pending.name,
+            remainingFiles: first.remainingFiles,
+            message: `Could not confirm session completion metadata (${errMsg}). The plan and index were kept as completed.`,
+          }
+        }
+        return {
+          status: "failed",
+          name: pending.name,
+          retriesRemaining: Math.max(0, MAX_CLEANUP_RETRIES - first.index.cleanupRetries),
+          remainingFiles: first.remainingFiles,
+          message: `Cleanup deferred: failed to confirm session completion metadata (${errMsg}).`,
+        }
+      }
+
+      // Re-verify files and journal after awaiting OpenCode session metadata sync.
+      const second = verifySnapshot()
+      if (second.kind === "done") return second.result
+
+      const cleanupOptions: CleanupOptions = {
+        expectPlan: second.planPresent,
+        ...(second.planPresent && second.currentPlanHash !== second.index.planHash
+          ? { confirmedPlanHash: second.currentPlanHash }
+          : {}),
+      }
+      const deletedFiles = second.remainingFiles
+
+      if (second.index.status === "completed") {
+        let journalHash: string
+        const journal = beginCleanup(second.index)
+        try {
+          journalHash = store.save(pending.name, journal, second.indexHash)
+        } catch (error) {
+          const errMsg = message(error)
+          const after = store.inspectRetained(pending.name)
+          const remaining = [
+            ...(after.plan.state === "present" ? [after.planPath] : []),
+            ...(after.index.state === "valid" ? [after.indexPath] : []),
+          ]
+          return {
+            status: "failed",
+            name: pending.name,
+            remainingFiles: remaining,
+            message: `Failed to record cleanup journal (${errMsg}). No files were deleted.`,
+          }
+        }
+        try {
+          store.cleanup(pending.name, {
+            indexHash: journalHash,
+            planHash: second.index.planHash,
+            sessionID: second.index.lastSessionID,
+          }, cleanupOptions)
+          return {
+            status: "deleted",
+            name: pending.name,
+            deletedFiles,
+            message: second.planPresent ? "Deleted the plan and TODO index." : "Deleted the remaining TODO index.",
+          }
+        } catch (error) {
+          const errMsg = message(error)
+          const currentJournal = (() => {
+            try { return store.loadWithHash(pending.name) } catch { return undefined }
+          })()
+          const journalIntact = currentJournal?.hash === journalHash && currentJournal.index.status === "cleanup"
+          let journalTampered = error instanceof CleanupJournalError || !journalIntact
+          let tamperedMsg: string | undefined = journalTampered ? errMsg : undefined
+          if (!journalTampered) {
+            try {
+              store.save(pending.name, recordCleanupFailure(journal, errMsg), journalHash)
+            } catch (saveError) {
+              if (saveError instanceof CleanupJournalError) {
+                journalTampered = true
+                tamperedMsg = message(saveError)
+              }
+              // Keep committed journal as-is if secondary write fails.
+            }
+          }
+          const after = store.inspectCleanup(pending.name)
+          const suspicious = journalTampered ? (tamperedMsg ?? errMsg) : (after.suspicious ?? undefined)
+          return {
+            status: "failed",
+            name: pending.name,
+            message: tamperedMsg ?? errMsg,
+            retriesRemaining: after.retriesRemaining,
+            remainingFiles: after.remainingFiles,
+            ...(suspicious ? { suspicious } : {}),
+          }
+        }
+      }
+
+      // second.index.status === "cleanup"
+      try {
+        store.retryCleanup(pending.name, {
+          indexHash: second.indexHash,
+          planHash: second.index.planHash,
+          sessionID: second.index.lastSessionID,
+        }, cleanupOptions)
+        return {
+          status: "deleted",
+          name: pending.name,
+          deletedFiles,
+          message: second.planPresent ? "Deleted the plan and TODO index." : "Deleted the remaining TODO index.",
+        }
+      } catch (error) {
+        const errMsg = message(error)
+        const after = store.inspectCleanup(pending.name)
+        const suspicious = error instanceof CleanupJournalError ? errMsg : (after.suspicious ?? undefined)
+        return {
+          status: "failed",
+          name: pending.name,
+          message: errMsg,
+          retriesRemaining: after.retriesRemaining,
+          remainingFiles: after.remainingFiles,
+          ...(suspicious ? { suspicious } : {}),
+        }
+      }
+    } finally {
+      await release()
+    }
+  }
 
   async function retryCleanup(name: string): Promise<CleanupResult> {
     if (closing) throw new Error("Plan Manager is unloading")
@@ -917,7 +1650,9 @@ export async function setupPlanManager(ctx: SetupContext) {
           suspicious: before.suspicious,
         }
       }
-      if (!before.indexExists) throw new Error("No verified cleanup to recover")
+      if (!before.indexExists || !before.index || !before.indexHash || before.index.status !== "cleanup") {
+        throw new Error("No verified cleanup to recover")
+      }
       if (before.retriesRemaining <= 0) {
         return {
           cleaned: false,
@@ -926,8 +1661,8 @@ export async function setupPlanManager(ctx: SetupContext) {
           remainingFiles: before.remainingFiles,
         }
       }
-      const loaded = store.loadWithHash(name)
-      if (!loaded || loaded.index.status !== "cleanup") throw new Error("No verified cleanup to recover")
+      const loaded = { index: before.index, hash: before.indexHash }
+      assertScope(loaded.index, checkout(ctx.location.directory))
       try {
         await ensureCompletedMetadataSynced(name, loaded.index)
       } catch (error) {
@@ -943,6 +1678,7 @@ export async function setupPlanManager(ctx: SetupContext) {
           ...(suspicious ? { suspicious } : {}),
         }
       }
+      assertScope(loaded.index, checkout(ctx.location.directory))
       try {
         store.retryCleanup(name, {
           indexHash: loaded.hash,
@@ -977,6 +1713,7 @@ export async function setupPlanManager(ctx: SetupContext) {
       let outcome = "Implementation stopped."
       let success = false
       let committed = false
+      let settingsWarning: string | undefined
       let cleanupWarning: string | undefined
       let cleanupRetriesRemaining: number | undefined
       let remainingFiles: string[] | undefined
@@ -985,62 +1722,94 @@ export async function setupPlanManager(ctx: SetupContext) {
         const canComplete = event.kind === "succeeded" && run.ready && !run.pauseRequested && !run.unloading &&
           !closing && !run.fault && Boolean(run.index)
         if (canComplete && run.index) {
-          const current = checkout(ctx.location.directory)
-          const plan = store.readPlan(run.name)
-          const finalized = completePlan(run.index, current, plan.hash, autoCleanup)
-          // Commit point: persist verified completion before releasing session or deleting files.
-          const committedHash = persist(run, finalized)
-          committed = true
-          success = true
+          // Resolve project autoCleanup once before commit, then re-verify run, checkout, and plan after awaiting storage.
+          const resolved = await resolveAutoCleanupForSettle(run.checkout.project)
+          if (active.get(run.sessionID) !== run) return
+          const stillCanComplete = event.kind === "succeeded" && run.ready && !run.pauseRequested && !run.unloading &&
+            !closing && !run.fault && Boolean(run.index)
+          if (!stillCanComplete || !run.index) {
+            run.ready = false
+          } else {
+            const autoCleanup = resolved.autoCleanup
+            settingsWarning = resolved.warning
+            const current = checkout(ctx.location.directory)
+            const plan = store.readPlan(run.name)
+            const finalized = completePlan(run.index, current, plan.hash, autoCleanup)
+            // Commit point: persist verified completion before releasing session or deleting files.
+            const committedHash = persist(run, finalized, run.indexHash)
+            committed = true
+            success = true
 
-          let metadataSynced = false
-          try {
-            await syncCompletedMetadata(run.sessionID, run.name, finalized.planHash, finalized.updatedAt)
-            metadataSynced = true
-          } catch (error) {
-            cleanupWarning = `Session metadata update failed (${message(error)}); index kept for recovery.`
-          }
-
-          if (autoCleanup && metadataSynced) {
+            let metadataSynced = false
+            let bindingConflict = false
             try {
-              store.cleanup(run.name, {
-                indexHash: committedHash,
-                planHash: finalized.planHash,
-                sessionID: run.sessionID,
-              })
-              outcome = "Implementation verified. The plan and TODO index were removed. Build is ready."
+              await syncCompletedMetadata(
+                run.sessionID,
+                run.name,
+                finalized.planHash,
+                finalized.updatedAt,
+                { project: finalized.project, worktree: finalized.worktree, branch: finalized.branch },
+              )
+              metadataSynced = true
             } catch (error) {
               const errMsg = message(error)
-              const currentJournal = (() => {
-                try {
-                  return store.loadWithHash(run.name)
-                } catch {
-                  return undefined
-                }
-              })()
-              const journalIntact = currentJournal?.hash === committedHash && currentJournal.index.status === "cleanup"
-              const journalTampered = error instanceof CleanupJournalError || !journalIntact
-              if (!journalTampered) {
-                try {
-                  persist(run, recordCleanupFailure(finalized, errMsg))
-                } catch {
-                  // Keep committed journal as-is if secondary write fails.
-                }
+              cleanupWarning = `Session metadata update failed (${errMsg}); index kept for recovery.`
+              if (error instanceof CleanupJournalError) {
+                suspicious = errMsg
+                bindingConflict = true
               }
+            }
+
+            if (autoCleanup && metadataSynced) {
+              try {
+                store.cleanup(run.name, {
+                  indexHash: committedHash,
+                  planHash: finalized.planHash,
+                  sessionID: run.sessionID,
+                })
+                outcome = "Implementation verified. The plan and TODO index were removed. Build is ready."
+              } catch (error) {
+                const errMsg = message(error)
+                const currentJournal = (() => {
+                  try {
+                    return store.loadWithHash(run.name)
+                  } catch {
+                    return undefined
+                  }
+                })()
+                const journalIntact = currentJournal?.hash === committedHash && currentJournal.index.status === "cleanup"
+                let journalTampered = error instanceof CleanupJournalError || !journalIntact
+                let tamperedMsg: string | undefined = journalTampered ? errMsg : undefined
+                if (!journalTampered) {
+                  try {
+                    persist(run, recordCleanupFailure(finalized, errMsg), committedHash)
+                  } catch (saveError) {
+                    if (saveError instanceof CleanupJournalError) {
+                      journalTampered = true
+                      tamperedMsg = message(saveError)
+                    }
+                    // Keep committed journal as-is if secondary write fails.
+                  }
+                }
+                const inspection = store.inspectCleanup(run.name)
+                cleanupWarning = tamperedMsg ?? errMsg
+                cleanupRetriesRemaining = inspection.retriesRemaining
+                remainingFiles = inspection.remainingFiles
+                suspicious = journalTampered ? (tamperedMsg ?? errMsg) : (inspection.suspicious ?? undefined)
+                outcome = "Implementation verified and Build is ready, but automatic cleanup failed."
+              }
+            } else if (autoCleanup) {
               const inspection = store.inspectCleanup(run.name)
-              cleanupWarning = errMsg
               cleanupRetriesRemaining = inspection.retriesRemaining
               remainingFiles = inspection.remainingFiles
-              suspicious = journalTampered ? errMsg : (inspection.suspicious ?? undefined)
-              outcome = "Implementation verified and Build is ready, but automatic cleanup failed."
+              outcome = bindingConflict
+                ? "Implementation verified and files were kept, but session binding conflicted; Build access could not be confirmed."
+                : "Implementation verified and Build is ready. Cleanup deferred until session metadata syncs."
+            } else {
+              outcome = bindingConflict
+                ? "Implementation verified and files were kept, but session binding conflicted; Build access could not be confirmed."
+                : "Implementation verified. The plan and TODO index were kept. Build is ready."
             }
-          } else if (autoCleanup) {
-            const inspection = store.inspectCleanup(run.name)
-            cleanupRetriesRemaining = inspection.retriesRemaining
-            remainingFiles = inspection.remainingFiles
-            outcome = "Implementation verified and Build is ready. Cleanup deferred until session metadata syncs."
-          } else {
-            outcome = "Implementation verified. The plan and TODO index were kept. Build is ready."
           }
         } else if (event.kind === "succeeded" && run.ready && run.index) {
           // Finish was requested but interrupted/faulted before settling.
@@ -1063,7 +1832,7 @@ export async function setupPlanManager(ctx: SetupContext) {
                 saved = undefined
               }
             }
-            if (saved && !isCompleted(saved) && saved.lastSessionID === run.sessionID) {
+            if (saved && saved.status === "running" && saved.lastSessionID === run.sessionID) {
               let next: Index
               if (run.pauseRequested || event.kind === "pause") {
                 next = pausePlan(saved, "Paused via /plan-pause")
@@ -1101,11 +1870,12 @@ export async function setupPlanManager(ctx: SetupContext) {
                 outcome = "Turn ended before completion. Reply in this session to continue or use /implement."
               }
               try {
-                store.save(run.name, next)
+                const savedHash = store.save(run.name, next, run.indexHash)
                 run.index = next
+                run.indexHash = savedHash
               } catch (saveError) {
-                outcome = message(saveError)
-                if (run.pauseRequested || event.kind === "pause") run.pauseError = outcome
+                outcome = fault ?? message(saveError)
+                if (run.pauseRequested || event.kind === "pause") run.pauseError = message(saveError)
               }
             } else if (!saved && (run.pauseRequested || event.kind === "pause")) {
               try {
@@ -1135,6 +1905,7 @@ export async function setupPlanManager(ctx: SetupContext) {
           name: run.name,
           message: outcome,
           success,
+          ...(settingsWarning ? { settingsWarning } : {}),
           ...(cleanupWarning ? { cleanupWarning } : {}),
           ...(cleanupRetriesRemaining !== undefined ? { cleanupRetriesRemaining } : {}),
           ...(remainingFiles ? { remainingFiles } : {}),
@@ -1163,13 +1934,11 @@ export async function setupPlanManager(ctx: SetupContext) {
     let run: Run | undefined
     try {
       const current = checkout(ctx.location.directory)
-      const saved = store.load(name)
-      if (saved) assertCheckout(saved, current)
-      if (saved?.status === "completed") {
-        await release()
-        return { message: "This implementation is already verified and retained." }
-      }
+      const loaded = store.loadWithHash(name)
+      const saved = loaded?.index
+      const savedHash = loaded?.hash ?? null
       if (saved?.status === "cleanup") {
+        assertScope(saved, current)
         const inspection = store.inspectCleanup(name)
         await release()
         const baseMessage = inspection.suspicious
@@ -1186,6 +1955,11 @@ export async function setupPlanManager(ctx: SetupContext) {
           ...(inspection.lastError ? { cleanupError: inspection.lastError } : {}),
         }
       }
+      if (saved) assertCheckout(saved, current)
+      if (saved?.status === "completed") {
+        await release()
+        return { message: "This implementation is already verified and retained." }
+      }
       const plan = store.readPlan(name)
       if (!plan.content.trim()) throw new Error("The plan is empty")
       if (saved && saved.planHash !== plan.hash) throw new Error("Plan changed. Restore its original content to resume.")
@@ -1194,7 +1968,7 @@ export async function setupPlanManager(ctx: SetupContext) {
       }
       if (saved?.activeSessionID) {
         const prior = await ctx.session.get({ sessionID: saved.activeSessionID }).catch((error: unknown) => {
-          if (record(error) && (error._tag === "SessionNotFoundError" || error.status === 404)) return undefined
+          if (isSessionNotFound(error)) return undefined
           throw error
         })
         if (prior) {
@@ -1206,7 +1980,7 @@ export async function setupPlanManager(ctx: SetupContext) {
       const priorOwner = saved?.lastSessionID ?? store.readOwner(name)
       if (!saved && priorOwner) {
         const priorSession = await ctx.session.get({ sessionID: priorOwner }).catch((error: unknown) => {
-          if (record(error) && (error._tag === "SessionNotFoundError" || error.status === 404)) return undefined
+          if (isSessionNotFound(error)) return undefined
           throw error
         })
         const priorParsed = parseBinding(priorSession?.metadata?.[marker])
@@ -1240,13 +2014,22 @@ export async function setupPlanManager(ctx: SetupContext) {
         ],
       })
       if (closing) throw new Error("Plan Manager is unloading")
-      store.writeOwner(name, session.id)
-      if (priorOwner && priorOwner !== session.id) {
-        await supersedeSessionIfManaged(priorOwner, name, plan.hash, Boolean(saved)).catch(() => {})
-      }
       if (saved && blocked) {
         const handedOff = handoffBlocked(saved, current, plan.hash, session.id)
-        store.save(name, handedOff)
+        const writtenHash = store.save(name, handedOff, savedHash)
+        try {
+          store.writeOwner(name, session.id)
+        } catch (ownerError) {
+          try {
+            store.save(name, saved, writtenHash)
+          } catch {
+            // Keep written index if rollback fails or index changed externally.
+          }
+          throw ownerError
+        }
+        if (priorOwner && priorOwner !== session.id) {
+          await supersedeSessionIfManaged(priorOwner, name, plan.hash, true).catch(() => {})
+        }
         internalPrompts.add(session.id)
         try {
           const failedNote = handedOff.failedBlockerChecks?.length
@@ -1269,6 +2052,23 @@ export async function setupPlanManager(ctx: SetupContext) {
             : "Plan restored (awaiting input). Reply in this session with an update on the saved blockers.",
         }
       }
+      const nextIndex = saved ? resume(saved, current, plan.hash, session.id) : undefined
+      const nextHash = nextIndex ? store.save(name, nextIndex, savedHash) : savedHash
+      try {
+        store.writeOwner(name, session.id)
+      } catch (ownerError) {
+        if (saved && nextIndex && nextHash) {
+          try {
+            store.save(name, saved, nextHash)
+          } catch {
+            // Keep written index if rollback fails or index changed externally.
+          }
+        }
+        throw ownerError
+      }
+      if (priorOwner && priorOwner !== session.id) {
+        await supersedeSessionIfManaged(priorOwner, name, plan.hash, Boolean(saved)).catch(() => {})
+      }
       const deferred = createDeferred()
       run = {
         id: nextRunID++,
@@ -1277,7 +2077,8 @@ export async function setupPlanManager(ctx: SetupContext) {
         checkout: current,
         plan,
         release,
-        index: saved ? resume(saved, current, plan.hash, session.id) : undefined,
+        index: nextIndex,
+        indexHash: nextHash,
         restored: false,
         stopping: false,
         pauseRequested: false,
@@ -1294,7 +2095,6 @@ export async function setupPlanManager(ctx: SetupContext) {
         resolveDone: deferred.resolve,
       }
       active.set(session.id, run)
-      if (run.index) persist(run, run.index)
       internalPrompts.add(session.id)
       try {
         await ctx.session.prompt({
@@ -1347,6 +2147,7 @@ export async function setupPlanManager(ctx: SetupContext) {
 
   return async () => {
     closing = true
+    pendingDeletes.clear()
     try {
       await Promise.allSettled(Array.from(active.values(), (run) => stop(run, { kind: "unload" })))
     } finally {

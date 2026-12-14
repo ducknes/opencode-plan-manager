@@ -16,6 +16,7 @@ const reasonLabels: Record<StopReason, string> = {
 
 export function statusLabel(index?: Index) {
   if (!index) return "new"
+  if (index.status === "completed") return "completed (retained)"
   if (index.status === "cleanup") {
     const left = Math.max(0, MAX_CLEANUP_RETRIES - index.cleanupRetries)
     return left > 0 ? `cleanup pending (${left}/${MAX_CLEANUP_RETRIES} retries left)` : "cleanup exhausted"
@@ -43,6 +44,16 @@ export function progress(index?: Index) {
   const total = index?.tasks.length ?? 0
   const done = index?.tasks.filter((task) => task.status === "completed").length ?? 0
   return { done, total, percent: total ? Math.round(done * 100 / total) : 0 }
+}
+
+export function orderForImplement(rows: PlanRow[]): PlanRow[] {
+  const others: PlanRow[] = []
+  const completed: PlanRow[] = []
+  for (const row of rows) {
+    if (row.index?.status === "completed") completed.push(row)
+    else others.push(row)
+  }
+  return [...others, ...completed]
 }
 
 export function summary(row: PlanRow) {
@@ -73,7 +84,7 @@ export function details(index: Index) {
     ...(index.stopReason ? [`Stop reason: ${reasonLabels[index.stopReason]}`] : []),
     ...(index.stopDetail ? [`Detail: ${index.stopDetail}`] : []),
     ...(index.status === "cleanup" ? [
-      `Cleanup retries: ${index.cleanupRetries}/${MAX_CLEANUP_RETRIES}`,
+      `Cleanup retries: ${index.cleanupRetries}/${MAX_CLEANUP_RETRIES} (${Math.max(0, MAX_CLEANUP_RETRIES - index.cleanupRetries)} left)`,
       ...(index.cleanupError ? [`Cleanup error: ${index.cleanupError}`] : []),
     ] : []),
     `Project: ${index.project}`,

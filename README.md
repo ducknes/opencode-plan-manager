@@ -44,7 +44,7 @@ The release is distributed through GitHub. The `opencode-plan-manager` name on n
 
 ### Configure storage and cleanup
 
-Defaults are `~/.opencode/plan` for Markdown plans, `~/.opencode/todo` for progress, and `autoCleanup: true`. Values refer to the machine running the OpenCode **server**; create the plans directory and keep both directories under your account’s control. Paths must be absolute and cannot pass through symlinks. Spaces and Unicode are supported on the tested POSIX platforms.
+Defaults are `~/.opencode/plan` for Markdown plans, `~/.opencode/todo` for progress, and `autoCleanup: false` (completed Markdown plans and TODO indexes are **retained by default** until you delete them with `/plan-delete`). Values refer to the machine running the OpenCode **server**; create the plans directory and keep both directories under your account’s control. Paths must be absolute and cannot pass through symlinks. Spaces and Unicode are supported on the tested POSIX platforms.
 
 For custom settings, replace the installer’s string entry with an object using the **same** package path. With the default config location, an example `opencode.jsonc` fragment is:
 
@@ -56,11 +56,13 @@ For custom settings, replace the installer’s string entry with an object using
     "options": {
       "plansDirectory": "/path/to/saved plans",
       "indexesDirectory": "/path/to/saved todos",
-      "autoCleanup": false
+      "autoCleanup": true
     }
   }]
 }
 ```
+
+You can also toggle auto-cleanup per project directly in the TUI with `/plan-settings` (or from the command palette) without `/reload` or editing `opencode.json(c)`. Changing or resetting the setting applies on the next successful completion commit and never deletes already retained `completed` plans or alters pending `cleanup` journals.
 
 For script-managed installs, preserve the exact absolute `package` value the installer wrote so `./uninstall.sh` can recognize it. For a manual install, `package` can point directly to a checkout after `npm ci` and `npm run build`; register it once in server config. The server loads the TUI export too.
 
@@ -79,10 +81,12 @@ Open OpenCode in the project you want to change and enter `/implement`. Select *
 
 | Command | Action |
 | --- | --- |
-| `/implement` | Search for a saved plan and start or resume it. Existing indexes appear first. |
+| `/implement` | Search for a saved plan and start or resume it. Retained `completed` plans appear last. |
 | `/plans` | Browse plans and view any saved status without starting work. |
-| `/plan-status` | Inspect tasks, checkout, blockers, and verification results. |
+| `/plan-status` | Inspect tasks, checkout, blockers, verification results, and cleanup retries. |
 | `/plan-pause` | Interrupt the current implementation from its Build session and retain progress. |
+| `/plan-delete` | Search and explicitly delete one `completed` plan or retry one pending `cleanup` after confirmation. |
+| `/plan-settings` | View, toggle, or reset per-project `autoCleanup` in the TUI without `/reload`. |
 
 ```mermaid
 flowchart TD
@@ -94,10 +98,10 @@ flowchart TD
     E -- Yes --> F{"More tasks?"}
     F -- Yes --> D
     F -- No --> G["Pass final checks, call finish, and end the turn"]
-    G --> H["Commit verified result and release session to normal Build"]
-    H --> I{"Automatic cleanup enabled?"}
+    G --> H["Resolve project autoCleanup once, commit result, release session to Build"]
+    H --> I{"Project autoCleanup enabled?"}
+    I -- No default --> K["Keep immutable completed index and plan (delete later via /plan-delete)"]
     I -- Yes --> J["Remove plan and index (or defer/retry up to 3 times on error)"]
-    I -- No --> K["Keep immutable completed index and plan"]
     H --> L["Continue normal Build edits in the same session"]
     D -- Stop/Esc or input/decision blocker --> M["Save progress and reason; reply in same session to continue"]
     D -- /plan-pause or restart --> N["Save progress; resume via /implement (or reply after technical interruption)"]
@@ -108,8 +112,30 @@ flowchart TD
 Once all tasks and final checks pass, `plan_checkpoint finish` is accepted, the turn succeeds, and the verified result is durably saved, Plan Manager immediately releases **that** session back to normal OpenCode Build — regardless of whether `autoCleanup` is `true` or `false`:
 
 - Continue in the same conversation with full history, normal OpenCode permissions, and direct `write`, `edit`, `shell`, and native `todowrite` tools — without `Plan is paused`, `/implement`, a new session, or a summary.
-- When `autoCleanup: true` removes both the plan and index, the release persists across restarts in session metadata (without recreating deleted files).
-- When `autoCleanup: false` keeps the plan and index, the saved `completed` index remains an immutable historical record. Follow-up edits, new native TODOs, and `# plan-check` commands do not modify it. Selecting the completed plan in `/implement` only reports completion, and `/plan-pause` in that session reports no active plan while leaving Build available.
+- When `autoCleanup` is `false` (the default) and keeps the plan and index, the saved `completed` index remains an immutable historical record. Follow-up edits, new native TODOs, and `# plan-check` commands do not modify it. Selecting the completed plan in `/implement` only reports completion without starting a new session, and `/plan-pause` in that session reports no active plan while leaving Build available.
+- When `autoCleanup` is `true` or `/plan-delete` removes the plan and index, the release persists across restarts in session metadata (without recreating deleted files).
+
+### Project settings (`/plan-settings`)
+
+Run `/plan-settings` (or open **Configure Plan Manager settings** from the TUI command palette) at any time — no active plan is required. The dialog shows the canonical project, current `autoCleanup` mode, and its source:
+
+1. **TUI project choice** (highest priority) — persisted on the OpenCode server per canonical project (shared across linked Git worktrees, isolated per non-Git directory). Survives restarts and is visible across TUI clients without editing `opencode.json(c)`.
+2. **`opencode.json(c)` config** — used when no TUI project choice is stored (or after selecting **Use configuration**).
+3. **Default (`false`)** — used when neither TUI choice nor config option is set.
+
+- Turning auto-cleanup **on** from **off** (including **Use configuration** when config has `autoCleanup: true`) always warns about the project and permanent deletion of both the Markdown plan and TODO index on future completions, and requires explicit confirmation. Canceling or pressing `Esc` leaves the previous value and source unchanged.
+- Changes take effect on the next completion commit without `/reload` and never delete or modify existing `completed` plans or pending `cleanup` journals.
+
+### Explicit deletion (`/plan-delete`), cleanup, and retries
+
+Run `/plan-delete` to search and delete one retained `completed` plan (or retry one pending `cleanup` journal). Unfinished plans (new, running, paused, interrupted, awaiting input/decision) cannot be deleted.
+
+- **Worktree scope**: Deleting or retrying cleanup requires the original canonical project and worktree (or original canonical directory outside Git). Switching or deleting the Git branch after a merge, or being on a detached HEAD, is allowed. Resuming or finalizing an active plan still requires the exact original branch/commit and unchanged Markdown.
+- **Informed confirmation**: Before deleting, `/plan-delete` displays the plan name, exact server paths of the files to delete, the loss of saved progress/checks, and confirmation that your OpenCode session and Build access remain intact. If Markdown is already missing, it offers to delete only the remaining index; if both files are already gone, it shows a single Close action. Closing or pressing `Esc` changes nothing and spends no retries.
+- **Modified Markdown exception**: Automatic cleanup and regular retries (from notifications, `/implement`, or the `cleanup` RPC) always stop if the Markdown file changed after completion. Only `/plan-delete` can delete an edited regular Markdown file — after an explicit warning about losing subsequent edits and one-time confirmation bound to that exact file version. Any further edit invalidates the confirmation and requires a new review; the original verified `planHash` in the index is never overwritten.
+- **Cleanup failures do not block Build**: Implementation success is reported separately from cleanup warnings. You can edit immediately in Build and either defer cleanup or explicitly retry it from the warning prompt, `/implement`, or `/plan-delete`.
+- **Up to 3 explicit retries**: The initial automatic or confirmed manual deletion attempt does not count toward the 3 user-initiated retries (shared across all retry paths and restarts). Closing a prompt, viewing status, or restarting never consumes a retry. After 3 failed retries (`cleanup exhausted`), further retries are disabled and Plan Manager lists the remaining files for manual verification.
+- **Tampered or unsafe targets**: If a symlink, unsafe storage directory, corrupted/foreign index, or unexpected file swap is detected, cleanup stops immediately with a specific warning and cannot be bypassed by confirmation.
 
 ### Persistent TODOs and index compatibility
 
@@ -129,15 +155,6 @@ Plan Manager records why a run stopped and shows it with progress in `/implement
 - **Technical interruption (`interrupted`)**: Server restart, execution error, or lost owner saves the last durable state. Reopening history via `/resume` does not trigger edits or a second run; continue by replying in that session or by selecting the plan in `/implement` from a new session. Completed steps are never re-run, and the interrupted step requires fresh verification.
 
 Run `/implement` again in the original checkout to resume from a new session. The same plan cannot run concurrently; the kernel releases the lock if its owner exits, and an older session remains protected after another session takes over or completes the plan. Empty `.lock` files may remain and do not indicate an active run.
-
-### Cleanup and retries
-
-Automatic cleanup requires all tasks verified, passing final checks, no open blockers, a successful turn, durable completion commit, session metadata confirmation, and unchanged plan contents. The plugin removes only the matching Markdown file first, then its journal index.
-
-- **Cleanup failures do not block Build**: Implementation success is reported separately from cleanup warnings. You can edit immediately in Build and either defer cleanup or explicitly retry it from the warning prompt or by selecting the `cleanup` entry in `/implement`.
-- **Up to 3 explicit retries**: The initial automatic attempt does not count toward the 3 user-initiated retries. Closing the prompt, viewing status, or restarting never consumes a retry. If the Markdown file was already deleted and only the journal remains, retrying safely removes the remaining journal without re-running TODOs, checks, or creating a new session.
-- **After 3 failed retries**: Further automatic or RPC retries are disabled, and Plan Manager lists the remaining files so you can verify and remove them manually.
-- **Tampered or unsafe targets**: If the Markdown changed, became a symlink, or a storage directory is unsafe, cleanup stops immediately with a specific warning instead of telling you to blindly delete the files. With `autoCleanup: false`, completed plans and indexes are retained and pending cleanup journals are not auto-run.
 
 ## Troubleshooting and limits
 

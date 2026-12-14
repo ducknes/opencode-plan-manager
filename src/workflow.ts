@@ -197,6 +197,15 @@ export function completePlan(index: Index, current: Checkout, planHash: string, 
   }
 }
 
+// Starts deletion of a retained result. The journal keeps the verified run data unchanged:
+// original plan hash, completion time, tasks, checks and the completing session.
+export function beginCleanup(index: Index): Index {
+  if (index.status !== "completed") {
+    throw new Error(`Cannot start cleanup for plan status "${index.status}"`)
+  }
+  return { ...index, version: 2, status: "cleanup", cleanupRetries: 0, cleanupError: null }
+}
+
 export function beginCleanupRetry(index: Index): Index {
   if (index.status !== "cleanup") throw new Error("No verified cleanup to retry")
   if (index.cleanupRetries >= MAX_CLEANUP_RETRIES) {

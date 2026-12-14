@@ -34,7 +34,26 @@ export type CleanupInspection = {
   retriesRemaining: number
   lastError: string | null
   suspicious: string | null
+  index?: Index
+  indexHash?: string
 }
+export type FileProbe =
+  | { state: "present"; hash: string }
+  | { state: "missing" }
+  | { state: "error"; message: string }
+export type IndexProbe =
+  | { state: "valid"; index: Index; hash: string }
+  | { state: "missing" }
+  | { state: "error"; message: string }
+export type RetainedInspection = {
+  planPath: string
+  indexPath: string
+  plan: FileProbe
+  index: IndexProbe
+}
+// Per-attempt options: a confirmed hash never replaces the original planHash in the journal.
+export type CleanupOptions = { confirmedPlanHash?: string; expectPlan?: boolean }
+export type CleanupExpectation = { indexHash?: string; planHash?: string; sessionID?: string }
 export type SessionLookup =
   | { status: "unique"; name: string; index: Index }
   | { status: "none" }
@@ -282,6 +301,17 @@ export function assertCheckout(saved: Checkout, current: Checkout) {
   }
 }
 
+// Deletion of a retained result only requires the original project and worktree;
+// the branch or detached commit may change after a merge.
+export function assertScope(saved: Checkout, current: Checkout) {
+  if (saved.project !== current.project || saved.worktree !== current.worktree) {
+    throw new Error(
+      `Different project or worktree. Expected ${saved.worktree}; current ${current.worktree}. ` +
+      "Open the original worktree to delete this plan.",
+    )
+  }
+}
+
 export { progress } from "./plan-view.ts"
 
 function syncDirectory(directory: string) {
@@ -325,7 +355,15 @@ function unlinkFrom(directory: string, filename: string, expectedHash = "") {
   // A physical cwd pins the parent directory even if another process replaces its path.
   execFileSync("/bin/sh", ["-c", `
     set -eu
-    [ "$(pwd -P)" = "$1" ] && [ -f "./$2" ] && [ ! -L "./$2" ] || exit 70
+    has_exact() {
+      for entry in .* *; do
+        if [ "x$entry" = "x$1" ]; then
+          return 0
+        fi
+      done
+      return 1
+    }
+    [ "$(pwd -P)" = "$1" ] && has_exact "$2" && [ -f "./$2" ] && [ ! -L "./$2" ] || exit 70
     if [ -n "$3" ]; then
       if [ "$4" = linux ]; then
         digest=$(sha256sum < "./$2")
@@ -334,7 +372,7 @@ function unlinkFrom(directory: string, filename: string, expectedHash = "") {
       fi
       [ "\${digest%% *}" = "$3" ] || exit 70
     fi
-    [ "$(pwd -P)" = "$1" ] && [ -f "./$2" ] && [ ! -L "./$2" ] || exit 70
+    [ "$(pwd -P)" = "$1" ] && has_exact "$2" && [ -f "./$2" ] && [ ! -L "./$2" ] || exit 70
     exec rm "./$2"
   `, "plan-manager", directory, filename, expectedHash, process.platform], {
     cwd: directory, timeout: 5000, stdio: ["ignore", "pipe", "pipe"],
@@ -361,6 +399,10 @@ export class Store {
     const stats = lstatSync(path)
     if (!stats.isDirectory() || realpathSync(path) !== path) throw new Error(`Unsafe data directory: ${path}`)
     return path
+  }
+
+  private hasEntry(directory: string, filename: string) {
+    return readdirSync(directory).includes(filename)
   }
 
   private planPath(name: string) {
@@ -494,7 +536,7 @@ export class Store {
   }
 
   // Callers hold the plan lock for every write or cleanup.
-  save(name: string, index: Index): string {
+  save(name: string, index: Index, expectedHash?: string | null): string {
     const path = this.indexPath(name)
     if (index.version !== 1 && index.version !== 2) throw new Error("Invalid Plan Manager index schema")
     const normalized = normalizeAndValidate({ ...index, version: 2 }, true)
@@ -512,6 +554,16 @@ export class Store {
         closeSync(fd)
       }
       this.directory(this.indexes)
+      if (expectedHash === null) {
+        if (optional(() => lstatSync(path))) {
+          throw new CleanupJournalError("Plan index already exists unexpectedly before save; operation stopped")
+        }
+      } else if (expectedHash !== undefined) {
+        const current = optional(() => readRegular(path))
+        if (!current || hash(current) !== expectedHash) {
+          throw new CleanupJournalError("Cleanup journal changed unexpectedly before save; cleanup stopped")
+        }
+      }
       renameSync(temp, path)
       renamed = true
       syncDirectory(this.indexes)
@@ -571,11 +623,18 @@ export class Store {
     } catch (error) {
       suspicious = error instanceof Error ? error.message : String(error)
     }
-    const indexExists = Boolean(saved) || Boolean(optional(() => lstatSync(indexPath)))
+    let indexExists = Boolean(saved)
+    if (!indexExists) {
+      try {
+        indexExists = Boolean(optional(() => lstatSync(indexPath)))
+      } catch (error) {
+        suspicious ??= error instanceof Error ? error.message : String(error)
+      }
+    }
     let planExists = false
     try {
-      this.directory(this.plans)
-      const stat = optional(() => lstatSync(planPath))
+      const planDirectory = this.directory(this.plans)
+      const stat = this.hasEntry(planDirectory, name) ? optional(() => lstatSync(planPath)) : undefined
       if (stat) {
         planExists = true
         if (stat.isSymbolicLink()) {
@@ -585,12 +644,16 @@ export class Store {
         } else if (saved) {
           const original = readRegular(planPath)
           if (hash(original) !== saved.index.planHash) {
-            suspicious ??= "Plan changed; cleanup stopped"
+            suspicious ??= "Plan changed; cleanup stopped. Review and confirm the edited file in /plan-delete"
           }
         }
       }
     } catch (error) {
-      planExists = Boolean(optional(() => lstatSync(planPath)))
+      try {
+        planExists = this.hasEntry(this.directory(this.plans), name) && Boolean(optional(() => lstatSync(planPath)))
+      } catch {
+        planExists = false
+      }
       suspicious ??= error instanceof Error ? error.message : String(error)
     }
     if (saved && saved.index.status !== "cleanup") {
@@ -611,12 +674,62 @@ export class Store {
       retriesRemaining: Math.max(0, MAX_CLEANUP_RETRIES - retriesUsed),
       lastError: saved?.index.cleanupError ?? null,
       suspicious,
+      ...(saved ? { index: saved.index, indexHash: saved.hash } : {}),
     }
+  }
+
+  // Read-only inspection of a selected result: never writes, deletes or follows symlinks.
+  inspectRetained(name: string): RetainedInspection {
+    const planPath = this.planPath(name)
+    const indexPath = this.indexPath(name)
+    const describe = (error: unknown) => error instanceof Error ? error.message : String(error)
+    let index: IndexProbe
+    try {
+      const saved = this.readIndex(name)
+      index = saved ? { state: "valid", ...saved } : { state: "missing" }
+    } catch (error) {
+      index = { state: "error", message: `Cannot read the TODO index ${indexPath}: ${describe(error)}` }
+    }
+    let plan: FileProbe
+    try {
+      const directory = this.directory(this.plans)
+      const stat = this.hasEntry(directory, name) ? optional(() => lstatSync(planPath)) : undefined
+      if (!stat) {
+        plan = { state: "missing" }
+      } else if (stat.isSymbolicLink()) {
+        plan = { state: "error", message: `Refusing to use symlinked plan: ${planPath}` }
+      } else if (!stat.isFile()) {
+        plan = { state: "error", message: `Expected a regular file: ${planPath}` }
+      } else {
+        plan = { state: "present", hash: hash(readRegular(planPath)) }
+      }
+    } catch (error) {
+      plan = { state: "error", message: `Cannot read the plan ${planPath}: ${describe(error)}` }
+    }
+    return { planPath, indexPath, plan, index }
+  }
+
+  // Returns the hash allowed for deleting the current Markdown in this attempt.
+  private allowedPlanHash(saved: { index: Index }, original: Buffer | undefined, options?: CleanupOptions) {
+    if (options?.expectPlan === false && original) {
+      throw new Error("Plan file reappeared after review; cleanup stopped. Review it again in /plan-delete")
+    }
+    if (options?.expectPlan === true && !original) {
+      throw new Error("Plan file disappeared after review; cleanup stopped. Review it again in /plan-delete")
+    }
+    if (!original) return undefined
+    const actual = hash(original)
+    if (options?.confirmedPlanHash) {
+      if (actual === options.confirmedPlanHash) return actual
+      throw new Error("Plan changed after confirmation; cleanup stopped. Review it again in /plan-delete")
+    }
+    if (actual === saved.index.planHash) return actual
+    throw new Error("Plan changed; cleanup stopped. Review and confirm the edited file in /plan-delete")
   }
 
   private assertExpectedCleanupJournal(
     name: string,
-    expected?: { indexHash?: string; planHash?: string; sessionID?: string },
+    expected?: CleanupExpectation,
   ): { index: Index; hash: string } {
     let saved: { index: Index; hash: string } | undefined
     try {
@@ -646,14 +759,18 @@ export class Store {
     return saved
   }
 
-  cleanup(name: string, expected?: { indexHash?: string; planHash?: string; sessionID?: string }) {
+  cleanup(name: string, expected?: CleanupExpectation, options?: CleanupOptions) {
     const saved = this.assertExpectedCleanupJournal(name, expected)
     const path = this.planPath(name)
     const planDirectory = this.directory(this.plans)
-    const original = optional(() => readRegular(path))
-    if (original) {
-      if (hash(original) !== saved.index.planHash) throw new Error("Plan changed; cleanup stopped")
-      unlinkFrom(planDirectory, name, saved.index.planHash)
+    const original = this.hasEntry(planDirectory, name) ? optional(() => readRegular(path)) : undefined
+    const allowed = this.allowedPlanHash(saved, original, options)
+    if (allowed) {
+      unlinkFrom(planDirectory, name, allowed)
+    } else if (this.hasEntry(planDirectory, name)) {
+      throw new Error(options?.expectPlan === false
+        ? "Plan file reappeared after review; cleanup stopped. Review it again in /plan-delete"
+        : "Plan file reappeared during cleanup; cleanup stopped. Review it again in /plan-delete")
     }
     syncDirectory(planDirectory)
     // The verified index is the recovery journal until the plan deletion is durable.
@@ -662,31 +779,34 @@ export class Store {
   }
 
   // Callers hold the plan lock. Increments retry counter before attempting deletion.
-  retryCleanup(name: string, expected?: { indexHash?: string; planHash?: string; sessionID?: string }) {
+  retryCleanup(name: string, expected?: CleanupExpectation, options?: CleanupOptions) {
     const saved = this.assertExpectedCleanupJournal(name, expected)
     if (saved.index.cleanupRetries >= MAX_CLEANUP_RETRIES) {
       throw new Error(`Cleanup retry limit (${MAX_CLEANUP_RETRIES}) reached; remove remaining files manually after verifying them.`)
     }
     const planDirectory = this.directory(this.plans)
     const path = this.planPath(name)
-    const original = optional(() => readRegular(path))
-    if (original && hash(original) !== saved.index.planHash) {
-      throw new Error("Plan changed; cleanup stopped")
-    }
+    const original = this.hasEntry(planDirectory, name) ? optional(() => readRegular(path)) : undefined
+    // Checks before the counter write: a refused attempt does not spend a retry.
+    const allowed = this.allowedPlanHash(saved, original, options)
     const next: Index = {
       ...saved.index,
       version: 2,
       cleanupRetries: saved.index.cleanupRetries + 1,
     }
-    const savedHash = this.save(name, next)
+    const savedHash = this.save(name, next, saved.hash)
     try {
       const refreshed = this.assertExpectedCleanupJournal(name, {
         indexHash: savedHash,
         planHash: saved.index.planHash,
         sessionID: saved.index.lastSessionID,
       })
-      if (original) {
-        unlinkFrom(planDirectory, name, refreshed.index.planHash)
+      if (allowed) {
+        unlinkFrom(planDirectory, name, allowed)
+      } else if (this.hasEntry(planDirectory, name)) {
+        throw new Error(options?.expectPlan === false
+          ? "Plan file reappeared after review; cleanup stopped. Review it again in /plan-delete"
+          : "Plan file reappeared during cleanup; cleanup stopped. Review it again in /plan-delete")
       }
       syncDirectory(planDirectory)
       unlinkFrom(this.directory(this.indexes), basename(this.indexPath(name)), refreshed.hash)
@@ -694,14 +814,19 @@ export class Store {
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error)
       if (!(error instanceof CleanupJournalError)) {
+        let tampered: CleanupJournalError | undefined
         try {
           const current = this.readIndex(name)
-          if (current?.index.status === "cleanup" && current.hash === savedHash) {
-            this.save(name, { ...current.index, version: 2, cleanupError: msg })
+          if (!current || current.index.status !== "cleanup" || current.hash !== savedHash) {
+            tampered = new CleanupJournalError("Cleanup journal changed unexpectedly during retry; cleanup stopped")
+          } else {
+            this.save(name, { ...current.index, version: 2, cleanupError: msg }, savedHash)
           }
-        } catch {
-          // Ignore secondary write failure if index directory became unsafe.
+        } catch (saveError) {
+          if (saveError instanceof CleanupJournalError) tampered = saveError
+          // Ignore other secondary write failures if index directory became unsafe.
         }
+        if (tampered) throw tampered
       }
       throw error
     }

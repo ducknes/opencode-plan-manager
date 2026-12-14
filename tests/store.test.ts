@@ -1,11 +1,14 @@
 import assert from "node:assert/strict"
 import { execFileSync, spawn } from "node:child_process"
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
+import {
+  chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, readdirSync, renameSync,
+  rmSync, symlinkSync, unlinkSync, writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test, type TestContext } from "node:test"
-import { Store, assertCheckout, checkout, hash as createHashForPath, progress } from "../src/store.ts"
-import { checked, finalVerified, initialize, nativeTodos, resume, updateTodos } from "../src/workflow.ts"
+import { Store, assertCheckout, assertScope, checkout, hash as createHashForPath, progress } from "../src/store.ts"
+import { beginCleanup, checked, finalVerified, initialize, nativeTodos, resume, updateTodos } from "../src/workflow.ts"
 
 const name = "deploy.md"
 const initial = [
@@ -350,4 +353,389 @@ test("regression (round 2 P1 #5): writeOwner, readOwner, and lock refuse hard-li
   await assert.rejects(() => store.lock(name), /Unsafe lock/)
   // Victim file MUST NOT have been truncated or modified
   assert.equal(readFileSync(victim, "utf8"), "precious-content\n")
+})
+
+test("2.2 inspectRetained reads v1/v2 without rewriting, distinguishes missing vs error, and rejects unsafe targets", (t) => {
+  const { root, store, index } = fixture(t)
+  const completed = { ...complete(index), status: "completed" as const, activeSessionID: null }
+  store.save(name, completed)
+  const indexFile = join(store.indexes, readdirSync(store.indexes).find((f) => f.endsWith(".json"))!)
+
+  // Convert to v1 on disk and ensure inspectRetained reads without rewriting
+  const v1 = { ...completed, version: 1 } as Record<string, unknown>
+  delete v1.stopReason
+  delete v1.stopDetail
+  delete v1.cleanupRetries
+  delete v1.cleanupError
+  const v1Raw = `${JSON.stringify(v1, null, 2)}\n`
+  writeFileSync(indexFile, v1Raw)
+  const v1Probe = store.inspectRetained(name)
+  assert.equal(v1Probe.index.state, "valid")
+  assert.equal(v1Probe.index.index.version, 1)
+  assert.equal(v1Probe.plan.state, "present")
+  assert.equal(readFileSync(indexFile, "utf8"), v1Raw)
+
+  // Missing Markdown is distinguished from access error
+  const planPath = join(store.plans, name)
+  const originalContent = readFileSync(planPath, "utf8")
+  unlinkSync(planPath)
+  assert.equal(store.inspectRetained(name).plan.state, "missing")
+
+  writeFileSync(planPath, originalContent)
+  chmodSync(planPath, 0o000)
+  t.after(() => { try { chmodSync(planPath, 0o600) } catch {} })
+  const unreadable = store.inspectRetained(name)
+  assert.equal(unreadable.plan.state, "error")
+  chmodSync(planPath, 0o600)
+
+  // Symlinked plan is rejected as error
+  const outside = join(root, "outside.md")
+  writeFileSync(outside, "outside")
+  unlinkSync(planPath)
+  symlinkSync(outside, planPath)
+  const symlinked = store.inspectRetained(name)
+  assert.equal(symlinked.plan.state, "error")
+  assert.match(symlinked.plan.message, /symlink/i)
+  unlinkSync(planPath)
+  writeFileSync(planPath, originalContent)
+
+  // Corrupted index is reported as error
+  writeFileSync(indexFile, "{broken json")
+  const corrupt = store.inspectRetained(name)
+  assert.equal(corrupt.index.state, "error")
+
+  // Foreign index (planPath belongs to another file) is reported as error
+  store.save(name, completed)
+  const parsed = JSON.parse(readFileSync(indexFile, "utf8"))
+  parsed.planPath = join(store.plans, "other.md")
+  writeFileSync(indexFile, JSON.stringify(parsed))
+  const foreign = store.inspectRetained(name)
+  assert.equal(foreign.index.state, "error")
+
+  // Unsafe directory (symlinked plans dir) is reported as error
+  store.save(name, completed)
+  const movedPlans = join(root, "moved-plans")
+  renameSync(store.plans, movedPlans)
+  symlinkSync(movedPlans, store.plans, "dir")
+  const unsafeDir = store.inspectRetained(name)
+  assert.equal(unsafeDir.plan.state, "error")
+  assert.match(unsafeDir.plan.message, /Unsafe data directory/i)
+  unlinkSync(store.plans)
+  renameSync(movedPlans, store.plans)
+})
+
+test("2.3 atomic journal save, deletion order, sibling/.lock preservation, and failure recovery", async (t) => {
+  const { root, store, index } = fixture(t)
+  // Add sibling plan and index
+  writeFileSync(join(store.plans, "sibling.md"), "# Sibling\n\nKeep me.\n")
+  const siblingPlan = store.readPlan("sibling.md")
+  store.save("sibling.md", initialize([...initial], siblingPlan, checkout(root), "session-sibling"))
+
+  // Save completed plan and acquire lock (creating .lock)
+  const completed = { ...complete(index), status: "completed" as const, activeSessionID: null }
+  store.save(name, completed)
+  const release = await store.lock(name)
+  try {
+    // 1. Journal write failure (read-only indexes dir) leaves both files intact
+    chmodSync(store.indexes, 0o500)
+    t.after(() => { try { chmodSync(store.indexes, 0o700) } catch {} })
+    assert.throws(() => store.save(name, beginCleanup(completed)))
+    chmodSync(store.indexes, 0o700)
+    assert.equal(existsSync(join(store.plans, name)), true)
+    assert.equal(store.load(name)?.status, "completed")
+
+    // 2. Write journal atomically, then fail before Markdown deletion (read-only plans dir)
+    const journalHash = store.save(name, beginCleanup(completed))
+    chmodSync(store.plans, 0o500)
+    t.after(() => { try { chmodSync(store.plans, 0o700) } catch {} })
+    assert.throws(() => store.cleanup(name, {
+      indexHash: journalHash,
+      planHash: completed.planHash,
+      sessionID: completed.lastSessionID,
+    }))
+    chmodSync(store.plans, 0o700)
+    // Both files remain, journal is cleanup with 0 retries used
+    assert.equal(existsSync(join(store.plans, name)), true)
+    assert.equal(store.load(name)?.status, "cleanup")
+    assert.equal(store.load(name)?.cleanupRetries, 0)
+
+    // 3. Partial deletion (Markdown gone, index kept) -> retryCleanup deletes remaining index only
+    unlinkSync(join(store.plans, name))
+    const loaded = store.loadWithHash(name)!
+    store.retryCleanup(name, {
+      indexHash: loaded.hash,
+      planHash: loaded.index.planHash,
+      sessionID: loaded.index.lastSessionID,
+    }, { expectPlan: false })
+    assert.equal(store.load(name), undefined)
+    assert.equal(existsSync(join(store.plans, name)), false)
+  } finally {
+    await release()
+  }
+
+  // Sibling plan, sibling index, and .lock file remain intact
+  assert.equal(existsSync(join(store.plans, "sibling.md")), true)
+  assert.ok(store.load("sibling.md"))
+  assert.ok(readdirSync(store.indexes).some((entry) => entry.endsWith(".lock")))
+})
+
+test("2.4 modified Markdown requires per-attempt confirmedPlanHash, keeps original planHash, and blocks strict cleanup", (t) => {
+  const { store, index } = fixture(t)
+  const completed = { ...complete(index), status: "completed" as const, activeSessionID: null }
+  const originalPlanHash = completed.planHash
+  const journal = beginCleanup(completed)
+  const journalHash = store.save(name, journal)
+
+  // Version B: edited after completion
+  const planPath = join(store.plans, name)
+  writeFileSync(planPath, "# Edited version B\n")
+  const hashB = createHashForPath(readFileSync(planPath))
+  assert.notEqual(hashB, originalPlanHash)
+
+  // Strict autoCleanup and regular retryCleanup without confirmedPlanHash stop without spending retries
+  assert.throws(() => store.cleanup(name, { indexHash: journalHash }), /Plan changed/)
+  assert.throws(() => store.retryCleanup(name, { indexHash: journalHash }), /Plan changed/)
+  assert.equal(store.load(name)?.cleanupRetries, 0)
+  assert.equal(store.load(name)?.planHash, originalPlanHash)
+
+  // Version C: confirmation for B must NOT delete version C
+  writeFileSync(planPath, "# Edited version C\n")
+  assert.throws(
+    () => store.retryCleanup(name, { indexHash: journalHash }, { confirmedPlanHash: hashB, expectPlan: true }),
+    /Plan changed after confirmation/,
+  )
+  assert.equal(store.load(name)?.cleanupRetries, 0)
+  assert.equal(existsSync(planPath), true)
+
+  // Confirming current version C succeeds for that attempt
+  const hashC = createHashForPath(readFileSync(planPath))
+  store.retryCleanup(name, { indexHash: journalHash }, { confirmedPlanHash: hashC, expectPlan: true })
+  assert.equal(existsSync(planPath), false)
+  assert.equal(store.load(name), undefined)
+})
+
+test("2.5 unified 3-retry limit across v1 and v2 journals, crash-safe counter, and foreign journal protection", (t) => {
+  const { root, store, index } = fixture(t)
+  const verified = complete(index)
+  store.save(name, { ...verified, status: "cleanup", activeSessionID: null })
+  const indexFile = join(store.indexes, readdirSync(store.indexes).find((f) => f.endsWith(".json"))!)
+
+  // Legacy v1 cleanup journal (no cleanupRetries field) starts with 3 retries available
+  const v1 = { ...verified, version: 1, status: "cleanup", activeSessionID: null } as Record<string, unknown>
+  delete v1.cleanupRetries
+  delete v1.cleanupError
+  writeFileSync(indexFile, JSON.stringify(v1))
+  assert.equal(store.inspectCleanup(name).retriesRemaining, 3)
+
+  // Simulate 3 failed retries (e.g. plans dir read-only): counter increments before unlink and survives failure
+  chmodSync(store.plans, 0o500)
+  t.after(() => { try { chmodSync(store.plans, 0o700) } catch {} })
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const cur = store.loadWithHash(name)!
+    assert.throws(() => store.retryCleanup(name, { indexHash: cur.hash }))
+    assert.equal(store.load(name)?.cleanupRetries, attempt)
+    assert.equal(store.load(name)?.version, 2)
+  }
+  chmodSync(store.plans, 0o700)
+
+  // 4th retry is rejected
+  assert.throws(() => store.retryCleanup(name), /retry limit/)
+  assert.equal(store.load(name)?.cleanupRetries, 3)
+
+  // Foreign journal swapped in is NOT overwritten even on error
+  const foreignPlan = "# Foreign plan\n"
+  writeFileSync(join(store.plans, name), foreignPlan)
+  const p2 = store.readPlan(name)
+  const foreignIdx = { ...complete(initialize([...initial], p2, checkout(root), "session-foreign")), status: "cleanup" as const, activeSessionID: null }
+  store.save(name, foreignIdx)
+  const foreignRaw = readFileSync(indexFile, "utf8")
+
+  assert.throws(
+    () => store.retryCleanup(name, { indexHash: "0".repeat(64), planHash: verified.planHash, sessionID: verified.lastSessionID }),
+    /Cleanup journal changed unexpectedly/,
+  )
+  assert.equal(readFileSync(indexFile, "utf8"), foreignRaw)
+
+  // assertScope checks canonical project & worktree but allows branch changes
+  assertScope(
+    { project: "/tmp/repo", worktree: "/tmp/repo", branch: "old-branch" },
+    { project: "/tmp/repo", worktree: "/tmp/repo", branch: "main" },
+  )
+  assertScope(
+    { project: "/tmp/repo", worktree: "/tmp/repo", branch: "old-branch" },
+    { project: "/tmp/repo", worktree: "/tmp/repo", branch: null },
+  )
+  assert.throws(
+    () => assertScope(
+      { project: "/tmp/repo", worktree: "/tmp/repo", branch: "main" },
+      { project: "/tmp/repo", worktree: "/tmp/repo-wt", branch: "main" },
+    ),
+    /Different project or worktree/,
+  )
+})
+
+test("regression (retain-completed-plans P1 #1): case-insensitive rename demo.md -> Demo.md does not delete Demo.md", (t) => {
+  const { store, index } = fixture(t)
+  const completed = { ...complete(index), status: "completed" as const, activeSessionID: null }
+  store.save(name, completed)
+
+  // Rename deploy.md -> Deploy.md (same content, same hash)
+  const upper = "Deploy.md"
+  renameSync(join(store.plans, name), join(store.plans, upper))
+
+  // inspectRetained and inspectCleanup must treat deploy.md as missing, NOT present via Deploy.md
+  const probe = store.inspectRetained(name)
+  assert.equal(probe.plan.state, "missing")
+
+  const journalHash = store.save(name, beginCleanup(completed))
+  const insp = store.inspectCleanup(name)
+  assert.equal(insp.planExists, false)
+  assert.equal(insp.indexExists, true)
+
+  // Cleanup with expectPlan: true must reject and preserve Deploy.md
+  assert.throws(
+    () => store.cleanup(name, { indexHash: journalHash }, { expectPlan: true }),
+    /Plan file disappeared/,
+  )
+  assert.equal(readdirSync(store.plans).includes(upper), true)
+
+  // Cleanup with expectPlan: false deletes ONLY deploy.md's journal and leaves Deploy.md intact
+  store.cleanup(name, { indexHash: journalHash }, { expectPlan: false })
+  assert.equal(store.load(name), undefined)
+  assert.equal(readdirSync(store.plans).includes(upper), true)
+})
+
+test("regression (retain-completed-plans P1 #2): confirming modified version B rejects reverting to original version A", (t) => {
+  const { store, index } = fixture(t)
+  const completed = { ...complete(index), status: "completed" as const, activeSessionID: null }
+  const planPath = join(store.plans, name)
+  const versionA = readFileSync(planPath)
+  const journalHash = store.save(name, beginCleanup(completed))
+
+  // Edit to version B and compute confirmed hash
+  writeFileSync(planPath, "# Version B\n")
+  const hashB = createHashForPath(readFileSync(planPath))
+
+  // Revert back to original version A before deletion
+  writeFileSync(planPath, versionA)
+
+  assert.throws(
+    () => store.cleanup(name, { indexHash: journalHash }, { confirmedPlanHash: hashB, expectPlan: true }),
+    /Plan changed after confirmation/,
+  )
+  assert.throws(
+    () => store.retryCleanup(name, { indexHash: journalHash }, { confirmedPlanHash: hashB, expectPlan: true }),
+    /Plan changed after confirmation/,
+  )
+  assert.equal(existsSync(planPath), true)
+  assert.equal(store.load(name)?.cleanupRetries, 0)
+})
+
+test("regression (retain-completed-plans P2 #1): regular retryCleanup stops if absent Markdown reappears during counter write and refuses overwriting swapped journal", (t) => {
+  const { store, index } = fixture(t)
+  const completed = { ...complete(index), status: "completed" as const, activeSessionID: null }
+  const planPath = join(store.plans, name)
+  unlinkSync(planPath)
+  const journalHash = store.save(name, beginCleanup(completed))
+
+  // Case A: Markdown reappears during counter write in regular retryCleanup (no options)
+  const origSave = store.save.bind(store)
+  let injected = false
+  store.save = ((n: string, idx: typeof completed, expectedHash?: string) => {
+    const h = origSave(n, idx, expectedHash)
+    if (!injected) {
+      injected = true
+      writeFileSync(planPath, "# Reappeared during counter write\n")
+    }
+    return h
+  }) as typeof store.save
+  try {
+    assert.throws(
+      () => store.retryCleanup(name, { indexHash: journalHash }),
+      /Plan file reappeared/,
+    )
+  } finally {
+    store.save = origSave
+  }
+  assert.equal(existsSync(planPath), true)
+  assert.equal(store.load(name)?.status, "cleanup")
+  assert.equal(store.load(name)?.cleanupRetries, 1)
+
+  // Case B: conditional save refuses to overwrite a swapped journal before counter write
+  const current = store.loadWithHash(name)!
+  const indexFile = join(store.indexes, readdirSync(store.indexes).find((f) => f.endsWith(".json"))!)
+  const foreignRaw = JSON.stringify({ ...current.index, lastSessionID: "ses_swapped" }, null, 2) + "\n"
+  writeFileSync(indexFile, foreignRaw)
+  assert.throws(
+    () => store.save(name, { ...current.index, cleanupRetries: 2 }, current.hash),
+    /Cleanup journal changed unexpectedly/,
+  )
+  assert.equal(readFileSync(indexFile, "utf8"), foreignRaw)
+})
+
+test("regression (retain-completed-plans P2 #2): missing plans directory is reported as error in inspectRetained, not missing Markdown", (t) => {
+  const { store, index } = fixture(t)
+  const completed = { ...complete(index), status: "completed" as const, activeSessionID: null }
+  store.save(name, completed)
+
+  rmSync(store.plans, { recursive: true, force: true })
+  const probe = store.inspectRetained(name)
+  assert.equal(probe.index.state, "valid")
+  assert.equal(probe.plan.state, "error")
+})
+
+test("regression (retain-completed-plans round 2 P2 #2): inspectCleanup returns suspicious instead of throwing when plans dir is replaced by symlink", (t) => {
+  const { root, store, index } = fixture(t)
+  const completed = { ...complete(index), status: "completed" as const, activeSessionID: null }
+  store.save(name, beginCleanup(completed))
+
+  const decoy = join(root, "decoy-plans")
+  mkdirSync(decoy, { recursive: true })
+  rmSync(store.plans, { recursive: true, force: true })
+  symlinkSync(decoy, store.plans)
+
+  const inspection = store.inspectCleanup(name)
+  assert.equal(inspection.planExists, false)
+  assert.match(inspection.suspicious ?? "", /Unsafe data directory/)
+})
+
+test("regression (retain-completed-plans round 3 P2 #1 & P2 #2): inspectCleanup handles file-replaced indexes dir and retryCleanup surfaces CleanupJournalError on diagnostic swap", (t) => {
+  // P2 #1: indexes dir replaced by a regular file must not throw from inspectCleanup
+  const { store, index } = fixture(t)
+  const completed = { ...complete(index), status: "completed" as const, activeSessionID: null }
+  store.save(name, beginCleanup(completed))
+
+  rmSync(store.indexes, { recursive: true, force: true })
+  writeFileSync(store.indexes, "not a directory\n")
+  const inspection = store.inspectCleanup(name)
+  assert.equal(inspection.indexExists, false)
+  assert.ok(inspection.suspicious)
+
+  // P2 #2: journal swapped during diagnostic error write in retryCleanup throws CleanupJournalError
+  const f2 = fixture(t)
+  const c2 = { ...complete(f2.index), status: "completed" as const, activeSessionID: null }
+  const jHash = f2.store.save(name, beginCleanup(c2))
+  chmodSync(f2.store.plans, 0o500)
+  t.after(() => { try { chmodSync(f2.store.plans, 0o700) } catch {} })
+
+  const origSave = f2.store.save.bind(f2.store)
+  let swapped = false
+  f2.store.save = ((n: string, idx: typeof c2, expectedHash?: string) => {
+    if (!swapped && expectedHash && idx.cleanupError) {
+      swapped = true
+      origSave(n, { ...idx, lastSessionID: "ses_swapped_retry", cleanupError: null })
+    }
+    return origSave(n, idx, expectedHash)
+  }) as typeof f2.store.save
+  try {
+    assert.throws(
+      () => f2.store.retryCleanup(name, { indexHash: jHash }),
+      (err: unknown) => err instanceof Error && err.name === "CleanupJournalError",
+    )
+  } finally {
+    f2.store.save = origSave
+    chmodSync(f2.store.plans, 0o700)
+  }
+  assert.equal(swapped, true)
+  assert.equal(f2.store.load(name)?.lastSessionID, "ses_swapped_retry")
 })

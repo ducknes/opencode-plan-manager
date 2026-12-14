@@ -1,7 +1,9 @@
 import assert from "node:assert/strict"
 import { execFileSync, spawn } from "node:child_process"
 import { once } from "node:events"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import {
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync,
+} from "node:fs"
 import { createServer } from "node:http"
 import type { AddressInfo } from "node:net"
 import { tmpdir } from "node:os"
@@ -10,7 +12,10 @@ import { test } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 import { OpenCode } from "@opencode/client"
 import { applyEdits, modify } from "jsonc-parser"
-import { type CleanupResult, Plans, type StartResult } from "../src/rpc.ts"
+import {
+  type CleanupResult, type DeleteConfirmResult, type DeletePrepareResult, Plans, type SettingsSetResult,
+  type SettingsState, type StartResult,
+} from "../src/rpc.ts"
 import { Store } from "../src/store.ts"
 
 const name = "Smoke plan.md"
@@ -33,7 +38,7 @@ function assertMinVersion(raw: string, min: readonly [number, number, number]) {
 }
 
 test("v2.4.5+ loads the installed plugin and verifies full session lifecycle, Build release, recovery, and cleanup retries", {
-  timeout: 180_000,
+  timeout: 240_000,
 }, async (t) => {
   assertMinVersion(execFileSync("opencode", ["--version"], { encoding: "utf8" }).trim(), [2, 4, 5])
   const root = mkdtempSync(join(realpathSync(tmpdir()), "plan-manager-runtime-"))
@@ -128,8 +133,9 @@ test("v2.4.5+ loads the installed plugin and verifies full session lifecycle, Bu
   assert.match(readFileSync(configPath, "utf8"), /keep this comment/)
   assert.equal(readFileSync(cliPath, "utf8"), "{}\n")
   const plugin = join(config, "local-plugins", "plan-manager")
-  function configureCleanup(autoCleanup: boolean) {
-    const options = { plansDirectory: `${store.plans}/`, indexesDirectory: store.indexes, autoCleanup }
+  function configureCleanup(autoCleanup?: boolean) {
+    const options: Record<string, unknown> = { plansDirectory: `${store.plans}/`, indexesDirectory: store.indexes }
+    if (autoCleanup !== undefined) options.autoCleanup = autoCleanup
     writeFileSync(configPath, applyEdits(readFileSync(configPath, "utf8"),
       modify(readFileSync(configPath, "utf8"), ["plugins", 3], { package: plugin, options }, {})))
   }
@@ -482,6 +488,154 @@ test("v2.4.5+ loads the installed plugin and verifies full session lifecycle, Bu
   assert.equal(existsSync(okRetryPath), false)
   assert.equal(store.load(okRetryPlan), undefined)
   assert.deepEqual(sequence, [])
+
+  // --- Scenario 7 (1.3 & 1.7): Default retention (no autoCleanup key), RPC toggle without reload, restart persistence, reset ---
+  await shutdown()
+  configureCleanup(undefined)
+  const configBeforeSettings = readFileSync(configPath, "utf8")
+  assert.doesNotMatch(configBeforeSettings, /"autoCleanup"/)
+  const defaultPlan = "Default retain.md"
+  const defaultPlanPath = join(store.plans, defaultPlan)
+  writeFileSync(defaultPlanPath, "Verify ready under default retention.\n")
+  child = launch()
+  const defConn = await connect()
+
+  const defSettings = await defConn.rpc.settingsGet({}, options) as SettingsState
+  assert.equal(defSettings.autoCleanup, false)
+  assert.equal(defSettings.source, "default")
+
+  sequence = [todo("pending"), todo("in_progress"), check, todo("completed"), check, checkpoint, "Default retained."]
+  const defStart = await defConn.rpc.start({ name: defaultPlan, model }, options) as StartResult
+  const defSessionID = defStart.sessionID!
+  const defCompleted = await until(() => {
+    const idx = store.load(defaultPlan)
+    return idx?.status === "completed" ? idx : undefined
+  }, "default retention completed")
+  assert.equal(existsSync(defaultPlanPath), true)
+  assert.deepEqual(sequence, [])
+
+  // Restart -> both files still retained, Build edits leave index unchanged, repeated /implement creates no new session
+  await shutdown()
+  child = launch()
+  const defAfterRestart = await connect()
+  assert.equal(existsSync(defaultPlanPath), true)
+  assert.deepEqual(store.load(defaultPlan), defCompleted)
+  const defBuildFile = join(project, "default-build.txt")
+  sequence = [writeTool(defBuildFile, "default build ok\n"), "Wrote default build file."]
+  await defAfterRestart.client.session.prompt({ sessionID: defSessionID, text: "Write default-build.txt." })
+  await defAfterRestart.client.experimental.session.wait({ sessionID: defSessionID })
+  assert.equal(readFileSync(defBuildFile, "utf8"), "default build ok\n")
+  assert.deepEqual(store.load(defaultPlan), defCompleted)
+  const defRepeat = await defAfterRestart.rpc.start({ name: defaultPlan, model }, options) as StartResult
+  assert.equal(defRepeat.sessionID, undefined)
+
+  // Task 1.7: Toggle ON via RPC without reload -> next completion auto-deletes!
+  const toggledOn = await defAfterRestart.rpc.settingsSet({ mode: "enable", confirmEnable: true }, options) as SettingsSetResult
+  assert.equal(toggledOn.updated, true)
+  assert.equal(toggledOn.settings.autoCleanup, true)
+  assert.equal(toggledOn.settings.source, "tui")
+
+  const toggleOnPlan = "Toggle on.md"
+  const toggleOnPath = join(store.plans, toggleOnPlan)
+  writeFileSync(toggleOnPath, "Verify ready with TUI autoCleanup ON.\n")
+  sequence = [todo("pending"), todo("in_progress"), check, todo("completed"), check, checkpoint, "Cleaned via TUI setting."]
+  await defAfterRestart.rpc.start({ name: toggleOnPlan, model }, options)
+  await until(() => !existsSync(toggleOnPath) && !store.load(toggleOnPlan), "auto-cleanup after RPC enable")
+  assert.deepEqual(sequence, [])
+  // Previously retained plan is untouched
+  assert.equal(existsSync(defaultPlanPath), true)
+
+  // Toggle OFF via RPC without reload -> next completion retains both files!
+  const toggledOff = await defAfterRestart.rpc.settingsSet({ mode: "disable" }, options) as SettingsSetResult
+  assert.equal(toggledOff.updated, true)
+  assert.equal(toggledOff.settings.autoCleanup, false)
+  assert.equal(toggledOff.settings.source, "tui")
+
+  const toggleOffPlan = "Toggle off.md"
+  const toggleOffPath = join(store.plans, toggleOffPlan)
+  writeFileSync(toggleOffPath, "Verify ready with TUI autoCleanup OFF.\n")
+  sequence = [todo("pending"), todo("in_progress"), check, todo("completed"), check, checkpoint, "Retained after TUI disable."]
+  const retainBStart = await defAfterRestart.rpc.start({ name: toggleOffPlan, model }, options) as StartResult
+  const retainBSessionID = retainBStart.sessionID!
+  await until(() => store.load(toggleOffPlan)?.status === "completed", "retained after RPC disable")
+  assert.equal(existsSync(toggleOffPath), true)
+  assert.deepEqual(sequence, [])
+
+  // Restart server -> TUI choice persists; reset returns to default; opencode.jsonc was never modified!
+  await shutdown()
+  child = launch()
+  const afterSettingsRestart = await connect()
+  const persistedSettings = await afterSettingsRestart.rpc.settingsGet({}, options) as SettingsState
+  assert.equal(persistedSettings.autoCleanup, false)
+  assert.equal(persistedSettings.source, "tui")
+  const resetSettings = await afterSettingsRestart.rpc.settingsSet({ mode: "reset" }, options) as SettingsSetResult
+  assert.equal(resetSettings.updated, true)
+  assert.equal(resetSettings.settings.autoCleanup, false)
+  assert.equal(resetSettings.settings.source, "default")
+  assert.equal(readFileSync(configPath, "utf8"), configBeforeSettings)
+
+  // --- Scenario 8 (3.5): Explicit delete of 1 of 2 retained plans, Build after restart, partial delete & shared 3-retry limit ---
+  // We have two retained completed plans: defaultPlan and toggleOffPlan
+  const prepA = await afterSettingsRestart.rpc.deletePrepare({ name: defaultPlan }, options) as DeletePrepareResult
+  assert.equal(prepA.status, "ready")
+  assert.equal(prepA.files.length, 2)
+  const delA = await afterSettingsRestart.rpc.deleteConfirm({ token: prepA.token! }, options) as DeleteConfirmResult
+  assert.equal(delA.status, "deleted")
+  assert.equal(existsSync(defaultPlanPath), false)
+  assert.equal(store.load(defaultPlan), undefined)
+  // Second retained plan is still intact
+  assert.equal(existsSync(toggleOffPath), true)
+  assert.equal(store.load(toggleOffPlan)?.status, "completed")
+
+  // Restart -> deleted plan's completing session (defSessionID) STILL edits in Build without recreating files!
+  await shutdown()
+  child = launch()
+  const afterDelRestart = await connect()
+  sequence = [editTool(defBuildFile, "default build ok", "default build after delete"), "Edited after /plan-delete."]
+  await afterDelRestart.client.session.prompt({ sessionID: defSessionID, text: "Edit default-build.txt after deletion." })
+  await afterDelRestart.client.experimental.session.wait({ sessionID: defSessionID })
+  assert.equal(readFileSync(defBuildFile, "utf8"), "default build after delete\n")
+  assert.equal(existsSync(defaultPlanPath), false)
+  assert.equal(store.load(defaultPlan), undefined)
+
+  // Partial deletion + shared 3-retry limit across deleteConfirm and cleanup RPCs (0 new sessions, 0 TODOs, 0 checks)
+  const prepB = await afterDelRestart.rpc.deletePrepare({ name: toggleOffPlan }, options) as DeletePrepareResult
+  assert.equal(prepB.status, "ready")
+  chmodSync(store.plans, 0o500)
+  const failInit = await afterDelRestart.rpc.deleteConfirm({ token: prepB.token! }, options) as DeleteConfirmResult
+  assert.equal(failInit.status, "failed")
+  assert.equal(failInit.retriesRemaining, 3)
+  assert.equal(store.load(toggleOffPlan)?.status, "cleanup")
+
+  // Retry 1 via deleteConfirm -> 2 left
+  const prepR1 = await afterDelRestart.rpc.deletePrepare({ name: toggleOffPlan }, options) as DeletePrepareResult
+  assert.equal(prepR1.status, "ready")
+  const resR1 = await afterDelRestart.rpc.deleteConfirm({ token: prepR1.token! }, options) as DeleteConfirmResult
+  assert.equal(resR1.status, "failed")
+  assert.equal(resR1.retriesRemaining, 2)
+
+  // Retry 2 via cleanup RPC -> 1 left
+  const resR2 = await afterDelRestart.rpc.cleanup({ name: toggleOffPlan }, options) as CleanupResult
+  assert.equal(resR2.cleaned, false)
+  assert.equal(resR2.retriesRemaining, 1)
+
+  // Partial deletion: remove Markdown, then Retry 3 via deleteConfirm removes remaining index cleanly!
+  chmodSync(store.plans, 0o700)
+  unlinkSync(toggleOffPath)
+  const prepPartial = await afterDelRestart.rpc.deletePrepare({ name: toggleOffPlan }, options) as DeletePrepareResult
+  assert.equal(prepPartial.status, "ready")
+  assert.equal(prepPartial.planPresent, false)
+  assert.equal(prepPartial.files.length, 1)
+  const resPartial = await afterDelRestart.rpc.deleteConfirm({ token: prepPartial.token! }, options) as DeleteConfirmResult
+  assert.equal(resPartial.status, "deleted")
+  assert.equal(store.load(toggleOffPlan), undefined)
+  assert.deepEqual(sequence, [])
+  // Completing session B still has Build access
+  const bFile = join(project, "b-after-partial.txt")
+  sequence = [writeTool(bFile, "b ok\n"), "B ok."]
+  await afterDelRestart.client.session.prompt({ sessionID: retainBSessionID, text: "Write b-after-partial.txt." })
+  await afterDelRestart.client.experimental.session.wait({ sessionID: retainBSessionID })
+  assert.equal(readFileSync(bFile, "utf8"), "b ok\n")
 
   // Uninstall check
   await shutdown()

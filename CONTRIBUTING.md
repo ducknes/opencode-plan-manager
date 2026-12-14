@@ -11,7 +11,7 @@ npm run check:package
 npm run test:runtime
 ```
 
-- `src/server.ts` registers hooks and owns implementation sessions. `src/tui.ts` owns the four slash commands; `src/rpc.ts` connects the two.
+- `src/server.ts` registers hooks and owns implementation sessions. `src/tui.ts` owns the six slash commands (`/implement`, `/plans`, `/plan-status`, `/plan-pause`, `/plan-delete`, `/plan-settings`); `src/rpc.ts` connects the two.
 - `src/workflow.ts` enforces ordered, verified TODO transitions. `src/store.ts` owns Git identity, filesystem persistence, locks and cleanup.
 - The runtime test launches OpenCode with isolated homes and a scripted local provider. It never reads your OpenCode credentials. Use synthetic plans and indexes for additional fixtures.
 - Report reproducible bugs with the plugin version, OpenCode version, OS and architecture. Redact config, paths, transcripts and secrets; do not attach production plans or indexes.

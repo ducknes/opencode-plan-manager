@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { MAX_CLEANUP_RETRIES, type Checkout } from "../src/store.ts"
 import {
-  awaitDecision, awaitInput, beginCleanupRetry, canContinueInSession, checked, completePlan, finalVerified,
+  awaitDecision, awaitInput, beginCleanup, beginCleanupRetry, canContinueInSession, checked, completePlan, finalVerified,
   initialize, interruptPlan, isCompleted, nativeTodos, pausePlan, recordCleanupFailure, resume, updateTodos,
 } from "../src/workflow.ts"
 
@@ -137,4 +137,34 @@ test("completed and cleanup plans cannot transition back to running or paused", 
     assert.equal(retried.updatedAt, updatedAt)
   }
   assert.throws(() => beginCleanupRetry(retried), /retry limit/)
+})
+
+test("2.1 beginCleanup transitions completed to cleanup while preserving verified run data and rejecting other states", () => {
+  const verified = finishAllTasks()
+  const completed = completePlan(verified, location, plan.hash, false)
+
+  const journal = beginCleanup(completed)
+  assert.equal(journal.version, 2)
+  assert.equal(journal.status, "cleanup")
+  assert.equal(journal.cleanupRetries, 0)
+  assert.equal(journal.cleanupError, null)
+  assert.equal(journal.planHash, completed.planHash)
+  assert.equal(journal.updatedAt, completed.updatedAt)
+  assert.equal(journal.lastSessionID, completed.lastSessionID)
+  assert.equal(journal.activeSessionID, null)
+  assert.deepEqual(journal.tasks, completed.tasks)
+  assert.deepEqual(journal.verification, completed.verification)
+
+  // Cannot start cleanup from unfinished states
+  const running = startTaskOne()
+  assert.throws(() => beginCleanup(running), /Cannot start cleanup/)
+  assert.throws(() => beginCleanup(pausePlan(running)), /Cannot start cleanup/)
+  assert.throws(() => beginCleanup(interruptPlan(running, "server_shutdown")), /Cannot start cleanup/)
+  assert.throws(() => beginCleanup(awaitInput(running, "input_requested")), /Cannot start cleanup/)
+  assert.throws(() => beginCleanup(awaitDecision(running, "choice")), /Cannot start cleanup/)
+
+  // Cannot re-enter cleanup to reset used retries
+  const afterRetry = beginCleanupRetry(journal)
+  assert.equal(afterRetry.cleanupRetries, 1)
+  assert.throws(() => beginCleanup(afterRetry), /Cannot start cleanup/)
 })
