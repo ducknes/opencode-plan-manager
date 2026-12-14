@@ -93,25 +93,51 @@ flowchart TD
     E -- No --> D
     E -- Yes --> F{"More tasks?"}
     F -- Yes --> D
-    F -- No --> G["Pass final checks and finish the turn"]
-    G --> H{"Automatic cleanup enabled?"}
-    H -- Yes --> I["Remove the plan and index"]
-    H -- No --> J["Keep plan and completed index"]
-    D -- Pause or restart --> K["Keep persistent progress"]
-    K -- Resume --> B
+    F -- No --> G["Pass final checks, call finish, and end the turn"]
+    G --> H["Commit verified result and release session to normal Build"]
+    H --> I{"Automatic cleanup enabled?"}
+    I -- Yes --> J["Remove plan and index (or defer/retry up to 3 times on error)"]
+    I -- No --> K["Keep immutable completed index and plan"]
+    H --> L["Continue normal Build edits in the same session"]
+    D -- Stop/Esc or input/decision blocker --> M["Save progress and reason; reply in same session to continue"]
+    D -- /plan-pause or restart --> N["Save progress; resume via /implement (or reply after technical interruption)"]
 ```
 
-### Persistent TODOs and recovery
+### After completion: continuing in normal Build
 
-`plan-manager-<sha256-of-absolute-plan-path>.json` is an atomic, versioned TODO index. It records the Markdown content hash, canonical project/worktree paths, Git branch or detached commit, task order and status, verification commands and their exit codes, blockers, and session IDs. It stays on the server filesystem. The actual plan text and recovery context are sent to the configured model when implementing; use plans you trust and a provider appropriate for their contents.
+Once all tasks and final checks pass, `plan_checkpoint finish` is accepted, the turn succeeds, and the verified result is durably saved, Plan Manager immediately releases **that** session back to normal OpenCode Build — regardless of whether `autoCleanup` is `true` or `false`:
+
+- Continue in the same conversation with full history, normal OpenCode permissions, and direct `write`, `edit`, `shell`, and native `todowrite` tools — without `Plan is paused`, `/implement`, a new session, or a summary.
+- When `autoCleanup: true` removes both the plan and index, the release persists across restarts in session metadata (without recreating deleted files).
+- When `autoCleanup: false` keeps the plan and index, the saved `completed` index remains an immutable historical record. Follow-up edits, new native TODOs, and `# plan-check` commands do not modify it. Selecting the completed plan in `/implement` only reports completion, and `/plan-pause` in that session reports no active plan while leaving Build available.
+
+### Persistent TODOs and index compatibility
+
+`plan-manager-<sha256-of-absolute-plan-path>.json` is an atomic, versioned TODO index (schema v2). It records the Markdown content hash, canonical project/worktree paths, Git branch or detached commit, task order and status, verification commands and their exit codes, blockers, stop reason and diagnostic detail, cleanup retry count, and session IDs. It stays on the server filesystem. The actual plan text and recovery context are sent to the configured model when implementing; use plans you trust and a provider appropriate for their contents.
+
+**Index compatibility and rollback:** Version 2 reads existing version 1 indexes (`running`, `paused`, `cleanup`, `completed`) without rewriting them on inspection, preserving tasks, checks, blockers, and session IDs. Upgrading to version 2 happens atomically on the next save under the plan lock. Legacy `paused` indexes remain protected until explicitly resumed; legacy `running` indexes whose owner is gone recover as interrupted; legacy `completed` and `cleanup` indexes are checked against `lastSessionID`, and legacy `cleanup` journals start with all 3 explicit retries available. Older plugin versions only understand schema v1: before rolling back, stop active runs and keep the v2 indexes intact (do not downgrade them or run cleanup with an older version; reinstall a v2-compatible plugin to continue them).
 
 Native TODOs are experimental in OpenCode v2.4.5. The sidebar reads successful native `todowrite` calls from the session history. Plan Manager waits for that call to write the full list on start or replay the saved list on resume. The model must then update the whole list in order. Verification uses foreground shell calls starting with `# plan-check` followed by a newline. Failed checks must pass on retry; the plugin records results and ordering, while the model chooses what to test.
 
-Run `/implement` again in the original checkout. A new Build session restores the TODOs and requires fresh verification before further edits to an interrupted task. The same plan cannot run concurrently; the kernel releases the lock if its owner exits. Empty `.lock` files may remain and do not indicate an active run.
+### Stop/Esc, waiting states, `/plan-pause`, and recovery
 
-### Cleanup
+Plan Manager records why a run stopped and shows it with progress in `/implement` and `/plan-status`:
 
-Automatic cleanup requires all tasks verified, passing final checks, no open blockers, a successful turn, and unchanged plan contents. The plugin removes only the matching Markdown file and its own index. If the process stops after unlinking the plan, the remaining index serves as the journal; select it again in `/implement` to finish. Invalid indexes, symlinks and changed files stop cleanup. With `autoCleanup: false`, new completed indexes are retained, and pending cleanup journals are left alone.
+- **Stop/Esc (`awaiting_input`)**: Safely stops the current attempt and saves progress. Reply in the same session to adjust and continue without `/implement`; the interrupted task is revalidated before new edits.
+- **Waiting for input or decision (`awaiting_input` / `awaiting_decision`)**: When a blocker requires external access (e.g. VPN) or a user choice, Plan Manager saves the task and diagnostics and blocks autonomous edits until you reply. After replying to an input blocker, availability is rechecked before continuing.
+- **Explicit `/plan-pause` (`paused`)**: Intentionally pauses the run and releases the plan lock. Unmanaged edits remain blocked until you explicitly resume via `/implement`.
+- **Technical interruption (`interrupted`)**: Server restart, execution error, or lost owner saves the last durable state. Reopening history via `/resume` does not trigger edits or a second run; continue by replying in that session or by selecting the plan in `/implement` from a new session. Completed steps are never re-run, and the interrupted step requires fresh verification.
+
+Run `/implement` again in the original checkout to resume from a new session. The same plan cannot run concurrently; the kernel releases the lock if its owner exits, and an older session remains protected after another session takes over or completes the plan. Empty `.lock` files may remain and do not indicate an active run.
+
+### Cleanup and retries
+
+Automatic cleanup requires all tasks verified, passing final checks, no open blockers, a successful turn, durable completion commit, session metadata confirmation, and unchanged plan contents. The plugin removes only the matching Markdown file first, then its journal index.
+
+- **Cleanup failures do not block Build**: Implementation success is reported separately from cleanup warnings. You can edit immediately in Build and either defer cleanup or explicitly retry it from the warning prompt or by selecting the `cleanup` entry in `/implement`.
+- **Up to 3 explicit retries**: The initial automatic attempt does not count toward the 3 user-initiated retries. Closing the prompt, viewing status, or restarting never consumes a retry. If the Markdown file was already deleted and only the journal remains, retrying safely removes the remaining journal without re-running TODOs, checks, or creating a new session.
+- **After 3 failed retries**: Further automatic or RPC retries are disabled, and Plan Manager lists the remaining files so you can verify and remove them manually.
+- **Tampered or unsafe targets**: If the Markdown changed, became a symlink, or a storage directory is unsafe, cleanup stops immediately with a specific warning instead of telling you to blindly delete the files. With `autoCleanup: false`, completed plans and indexes are retained and pending cleanup journals are not auto-run.
 
 ## Troubleshooting and limits
 

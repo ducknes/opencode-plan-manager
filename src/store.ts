@@ -1,11 +1,20 @@
 import { execFileSync, spawn } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
 import {
-  closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync,
+  closeSync, constants, fstatSync, fsyncSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync,
   readFileSync, realpathSync, renameSync, writeFileSync,
 } from "node:fs"
 import { homedir } from "node:os"
 import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path"
+
+export const MAX_CLEANUP_RETRIES = 3
+
+export class CleanupJournalError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = "CleanupJournalError"
+  }
+}
 
 export type Checkout = { project: string; worktree: string; branch: string | null }
 export type Check = { scope: string; directory: string; command: string; exitCode: number | null; at: string }
@@ -15,18 +24,60 @@ export type Task = {
   status: "pending" | "in_progress" | "completed"
   priority: "high" | "medium" | "low"
 }
+export type CleanupInspection = {
+  planExists: boolean
+  indexExists: boolean
+  planPath: string
+  indexPath: string
+  remainingFiles: string[]
+  retriesUsed: number
+  retriesRemaining: number
+  lastError: string | null
+  suspicious: string | null
+}
+export type SessionLookup =
+  | { status: "unique"; name: string; index: Index }
+  | { status: "none" }
+  | { status: "ambiguous" }
+export type PlanStatus =
+  | "running"
+  | "awaiting_input"
+  | "awaiting_decision"
+  | "paused"
+  | "interrupted"
+  | "cleanup"
+  | "completed"
+export type StopReason =
+  | "user_interrupt"
+  | "input_requested"
+  | "decision_required"
+  | "explicit_pause"
+  | "execution_failed"
+  | "server_shutdown"
+  | "inactivity"
+  | "superseded"
+  | "owner_lost"
+  | "incomplete_turn"
+export type BlockerKind = "input" | "decision"
+export type BlockerCheckRef = { directory: string; command: string }
 export type Index = Checkout & {
-  version: 1
+  version: 1 | 2
   planPath: string
   planHash: string
   createdAt: string
   updatedAt: string
-  status: "running" | "paused" | "cleanup" | "completed"
+  status: PlanStatus
   activeSessionID: string | null
   lastSessionID: string
+  stopReason: StopReason | null
+  stopDetail: string | null
+  cleanupRetries: number
+  cleanupError: string | null
   tasks: Task[]
   verification: Check[]
   blockers: string[]
+  blockerKinds?: Record<string, BlockerKind>
+  failedBlockerChecks?: BlockerCheckRef[]
   revalidateTaskID: string | null
 }
 
@@ -51,17 +102,67 @@ export function verified(index: Index, scope: string) {
   return checks.length > 0 && checks.every((check) => check.exitCode === 0)
 }
 
-function validate(value: unknown): asserts value is Index {
-  if (!record(value) || value.version !== 1 || !absolute(value.planPath) ||
+const v1Statuses = new Set(["running", "paused", "cleanup", "completed"])
+const v2Statuses = new Set<PlanStatus>([
+  "running", "awaiting_input", "awaiting_decision", "paused", "interrupted", "cleanup", "completed",
+])
+const inputReasons = new Set<StopReason>(["user_interrupt", "input_requested"])
+const interruptedReasons = new Set<StopReason>([
+  "execution_failed", "server_shutdown", "inactivity", "superseded", "owner_lost", "incomplete_turn",
+])
+
+function validStopReason(status: PlanStatus, reason: unknown): reason is StopReason | null {
+  if (status === "running" || status === "cleanup" || status === "completed") return reason === null
+  if (status === "awaiting_input") return typeof reason === "string" && inputReasons.has(reason as StopReason)
+  if (status === "awaiting_decision") return reason === "decision_required"
+  if (status === "paused") return reason === null || reason === "explicit_pause"
+  return typeof reason === "string" && interruptedReasons.has(reason as StopReason)
+}
+
+function normalizeAndValidate(value: unknown, requireV2 = false): Index {
+  if (!record(value)) throw new Error("Invalid Plan Manager index schema")
+  const version = value.version
+  if (version !== 1 && version !== 2) throw new Error("Invalid Plan Manager index schema")
+  if ((requireV2 && version !== 2) ||
+    !absolute(value.planPath) ||
     typeof value.planHash !== "string" || !/^[a-f0-9]{64}$/.test(value.planHash) ||
     !absolute(value.project) || !absolute(value.worktree) ||
     !(value.branch === null || text(value.branch)) || !date(value.createdAt) || !date(value.updatedAt) ||
-    !["running", "paused", "cleanup", "completed"].some((status) => status === value.status) ||
+    typeof value.status !== "string" ||
+    (version === 1 ? !v1Statuses.has(value.status) : !v2Statuses.has(value.status as PlanStatus)) ||
     (value.status === "running" ? !text(value.activeSessionID) : value.activeSessionID !== null) ||
     !text(value.lastSessionID) || (value.status === "running" && value.activeSessionID !== value.lastSessionID) ||
+    !(value.revalidateTaskID === null || text(value.revalidateTaskID)) ||
     !Array.isArray(value.tasks) || value.tasks.length === 0 || !value.tasks.every(task) ||
     !Array.isArray(value.verification) || !Array.isArray(value.blockers) || !value.blockers.every(text)) {
     throw new Error("Invalid Plan Manager index schema")
+  }
+  const status = value.status as PlanStatus
+  let stopReason: StopReason | null = null
+  let stopDetail: string | null = null
+  let cleanupRetries = 0
+  let cleanupError: string | null = null
+  if (version === 2) {
+    if (!validStopReason(status, value.stopReason) ||
+      !(value.stopDetail === null || text(value.stopDetail)) ||
+      typeof value.cleanupRetries !== "number" || !Number.isInteger(value.cleanupRetries) ||
+      value.cleanupRetries < 0 || value.cleanupRetries > MAX_CLEANUP_RETRIES ||
+      (status !== "cleanup" && value.cleanupRetries !== 0) ||
+      !(value.cleanupError === null || text(value.cleanupError)) ||
+      (status !== "cleanup" && value.cleanupError !== null)) {
+      throw new Error("Invalid Plan Manager index schema")
+    }
+    stopReason = value.stopReason
+    stopDetail = value.stopDetail
+    cleanupRetries = value.cleanupRetries
+    cleanupError = value.cleanupError
+  } else {
+    if ((value.stopReason !== undefined && value.stopReason !== null) ||
+      (value.stopDetail !== undefined && value.stopDetail !== null) ||
+      (value.cleanupRetries !== undefined && value.cleanupRetries !== 0) ||
+      (value.cleanupError !== undefined && value.cleanupError !== null)) {
+      throw new Error("Invalid Plan Manager index schema")
+    }
   }
   const ids = new Set(value.tasks.map((item, index) => {
     if (item.id !== `T${index + 1}`) throw new Error("Invalid task ID or order")
@@ -78,16 +179,68 @@ function validate(value: unknown): asserts value is Index {
     if (checks.has(key)) throw new Error("Duplicate verification record")
     checks.add(key)
   }
-  const index = value as Index
+  let blockerKinds: Record<string, BlockerKind> | undefined
+  if (value.blockerKinds !== undefined) {
+    if (version !== 2 || !record(value.blockerKinds)) throw new Error("Invalid Plan Manager index schema")
+    const blockerSet = new Set(value.blockers as string[])
+    const parsedKinds: Record<string, BlockerKind> = {}
+    for (const [reason, kind] of Object.entries(value.blockerKinds)) {
+      if (!blockerSet.has(reason) || (kind !== "input" && kind !== "decision")) {
+        throw new Error("Invalid Plan Manager index schema")
+      }
+      parsedKinds[reason] = kind
+    }
+    if (Object.keys(parsedKinds).length > 0) blockerKinds = parsedKinds
+  }
+  let failedBlockerChecks: BlockerCheckRef[] | undefined
+  if (value.failedBlockerChecks !== undefined) {
+    if (version !== 2 || !Array.isArray(value.failedBlockerChecks)) throw new Error("Invalid Plan Manager index schema")
+    const seenFailed = new Set<string>()
+    const parsedFailed: BlockerCheckRef[] = []
+    for (const item of value.failedBlockerChecks) {
+      if (!record(item) || !absolute(item.directory) || !text(item.command)) {
+        throw new Error("Invalid Plan Manager index schema")
+      }
+      const key = JSON.stringify([item.directory, item.command])
+      if (seenFailed.has(key)) throw new Error("Duplicate failed blocker check record")
+      seenFailed.add(key)
+      parsedFailed.push({ directory: item.directory, command: item.command })
+    }
+    if (parsedFailed.length > 0) failedBlockerChecks = parsedFailed
+  }
+  const index: Index = {
+    project: value.project,
+    worktree: value.worktree,
+    branch: value.branch,
+    version,
+    planPath: value.planPath,
+    planHash: value.planHash,
+    createdAt: value.createdAt as string,
+    updatedAt: value.updatedAt as string,
+    status,
+    activeSessionID: value.activeSessionID as string | null,
+    lastSessionID: value.lastSessionID,
+    stopReason,
+    stopDetail,
+    cleanupRetries,
+    cleanupError,
+    tasks: value.tasks,
+    verification: value.verification as Check[],
+    blockers: value.blockers,
+    ...(blockerKinds ? { blockerKinds } : {}),
+    ...(failedBlockerChecks ? { failedBlockerChecks } : {}),
+    revalidateTaskID: value.revalidateTaskID as string | null,
+  }
   const first = index.tasks.findIndex((item) => item.status !== "completed")
   if (index.tasks.some((item, offset) =>
     (item.status === "completed" && (first !== -1 && offset > first || !verified(index, item.id))) ||
     (item.status === "in_progress" && offset !== first)
   ) || (index.revalidateTaskID !== null && index.tasks[first]?.id !== index.revalidateTaskID) ||
     (["cleanup", "completed"].includes(index.status) &&
-      (first !== -1 || index.blockers.length || !verified(index, "final")))) {
+      (first !== -1 || index.blockers.length || index.failedBlockerChecks?.length || !verified(index, "final")))) {
     throw new Error("Invalid task or verification state")
   }
+  return index
 }
 
 export function checkout(directory: string): Checkout {
@@ -129,11 +282,7 @@ export function assertCheckout(saved: Checkout, current: Checkout) {
   }
 }
 
-export function progress(index?: Index) {
-  const total = index?.tasks.length ?? 0
-  const done = index?.tasks.filter((task) => task.status === "completed").length ?? 0
-  return { done, total, percent: total ? Math.round(done * 100 / total) : 0 }
-}
+export { progress } from "./plan-view.ts"
 
 function syncDirectory(directory: string) {
   const fd = openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW)
@@ -240,13 +389,77 @@ export class Store {
     })
     if (buffer === undefined) return
     const value: unknown = JSON.parse(buffer.toString("utf8"))
-    validate(value)
-    if (value.planPath !== this.planPath(name)) throw new Error("Index belongs to a different plan")
-    return { index: value, hash: hash(buffer) }
+    const index = normalizeAndValidate(value)
+    if (index.planPath !== this.planPath(name)) throw new Error("Index belongs to a different plan")
+    return { index, hash: hash(buffer) }
   }
 
   load(name: string): Index | undefined {
     return this.readIndex(name)?.index
+  }
+
+  loadWithHash(name: string): { index: Index; hash: string } | undefined {
+    return this.readIndex(name)
+  }
+
+  readOwner(name: string): string | undefined {
+    const path = `${this.indexPath(name)}.lock`
+    const buffer = optional(() => {
+      this.directory(this.indexes)
+      const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+      try {
+        const stat = fstatSync(fd)
+        if (!stat.isFile() || stat.nlink !== 1) throw new Error(`Unsafe lock: ${path}`)
+        return readFileSync(fd)
+      } finally {
+        closeSync(fd)
+      }
+    })
+    const owner = buffer?.toString("utf8").trim()
+    return owner || undefined
+  }
+
+  writeOwner(name: string, sessionID: string): void {
+    const path = `${this.indexPath(name)}.lock`
+    this.directory(this.indexes, true)
+    const fd = openSync(path, constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600)
+    try {
+      const stat = fstatSync(fd)
+      if (!stat.isFile() || stat.nlink !== 1) throw new Error(`Unsafe lock: ${path}`)
+      ftruncateSync(fd, 0)
+      writeFileSync(fd, `${sessionID}\n`)
+      fsyncSync(fd)
+    } finally {
+      closeSync(fd)
+    }
+  }
+
+  findByLastSession(sessionID: string): SessionLookup {
+    const entries = optional(() => readdirSync(this.directory(this.indexes), { withFileTypes: true })) ?? []
+    const matches: { name: string; index: Index }[] = []
+    let corrupt = 0
+    for (const entry of entries) {
+      if (!/^plan-manager-[a-f0-9]{64}\.json$/.test(entry.name)) continue
+      if (!entry.isFile()) {
+        corrupt++
+        continue
+      }
+      try {
+        const value: unknown = JSON.parse(readRegular(join(this.indexes, entry.name)).toString("utf8"))
+        const index = normalizeAndValidate(value)
+        const name = basename(index.planPath)
+        if (this.planPath(name) !== index.planPath || basename(this.indexPath(name)) !== entry.name) {
+          corrupt++
+          continue
+        }
+        if (index.lastSessionID === sessionID) matches.push({ name, index })
+      } catch (error) {
+        if (!isMissing(error)) corrupt++
+      }
+    }
+    if (matches.length === 1 && corrupt === 0) return { status: "unique", ...matches[0] }
+    if (matches.length === 0 && corrupt === 0) return { status: "none" }
+    return { status: "ambiguous" }
   }
 
   list() {
@@ -259,9 +472,9 @@ export class Store {
       if (!entry.isFile() || !/^plan-manager-[a-f0-9]{64}\.json$/.test(entry.name)) continue
       try {
         const value: unknown = JSON.parse(readRegular(join(this.indexes, entry.name)).toString("utf8"))
-        validate(value)
-        const name = basename(value.planPath)
-        if (this.planPath(name) === value.planPath && basename(this.indexPath(name)) === entry.name) names.add(name)
+        const index = normalizeAndValidate(value)
+        const name = basename(index.planPath)
+        if (this.planPath(name) === index.planPath && basename(this.indexPath(name)) === entry.name) names.add(name)
       } catch (error) {
         // Existing plans still surface their invalid index as an error row below.
         if (!isMissing(error)) console.error(`Plan Manager: unreadable ${entry.name}: ${error}`)
@@ -281,17 +494,19 @@ export class Store {
   }
 
   // Callers hold the plan lock for every write or cleanup.
-  save(name: string, index: Index) {
+  save(name: string, index: Index): string {
     const path = this.indexPath(name)
-    validate(index)
-    if (index.planPath !== this.planPath(name)) throw new Error("Index belongs to a different plan")
+    if (index.version !== 1 && index.version !== 2) throw new Error("Invalid Plan Manager index schema")
+    const normalized = normalizeAndValidate({ ...index, version: 2 }, true)
+    if (normalized.planPath !== this.planPath(name)) throw new Error("Index belongs to a different plan")
     this.directory(this.indexes, true)
+    const payload = `${JSON.stringify(normalized, null, 2)}\n`
     const temp = `${path}.${randomUUID()}.tmp`
     const fd = openSync(temp, "wx", 0o600)
     let renamed = false
     try {
       try {
-        writeFileSync(fd, `${JSON.stringify(index, null, 2)}\n`)
+        writeFileSync(fd, payload)
         fsyncSync(fd)
       } finally {
         closeSync(fd)
@@ -303,6 +518,7 @@ export class Store {
     } finally {
       if (!renamed && optional(() => lstatSync(temp))) unlinkFrom(this.directory(this.indexes), basename(temp))
     }
+    return hash(payload)
   }
 
   async lock(name: string): Promise<() => Promise<void>> {
@@ -313,7 +529,8 @@ export class Store {
     // Keep the lock inode so competing processes never lock different inodes.
     const child = (() => {
       try {
-        if (!fstatSync(fd).isFile()) throw new Error(`Unsafe lock: ${path}`)
+        const stat = fstatSync(fd)
+        if (!stat.isFile() || stat.nlink !== 1) throw new Error(`Unsafe lock: ${path}`)
         const command = process.platform === "darwin" ? "lockf" : "flock"
         const lock = process.platform === "darwin" ? ["-ks", "-t", "0", "/dev/fd/3"] :
           ["-n", "-E", "75", "/proc/self/fd/3"]
@@ -343,9 +560,94 @@ export class Store {
     }
   }
 
-  cleanup(name: string) {
-    const saved = this.readIndex(name)
-    if (saved?.index.status !== "cleanup") throw new Error("No verified cleanup to recover")
+  inspectCleanup(name: string): CleanupInspection {
+    const planPath = this.planPath(name)
+    const indexPath = this.indexPath(name)
+    let suspicious: string | null = null
+    let saved: { index: Index; hash: string } | undefined
+    try {
+      this.directory(this.indexes)
+      saved = this.readIndex(name)
+    } catch (error) {
+      suspicious = error instanceof Error ? error.message : String(error)
+    }
+    const indexExists = Boolean(saved) || Boolean(optional(() => lstatSync(indexPath)))
+    let planExists = false
+    try {
+      this.directory(this.plans)
+      const stat = optional(() => lstatSync(planPath))
+      if (stat) {
+        planExists = true
+        if (stat.isSymbolicLink()) {
+          suspicious ??= `Refusing to remove symlinked plan: ${planPath}`
+        } else if (!stat.isFile()) {
+          suspicious ??= `Expected a regular file: ${planPath}`
+        } else if (saved) {
+          const original = readRegular(planPath)
+          if (hash(original) !== saved.index.planHash) {
+            suspicious ??= "Plan changed; cleanup stopped"
+          }
+        }
+      }
+    } catch (error) {
+      planExists = Boolean(optional(() => lstatSync(planPath)))
+      suspicious ??= error instanceof Error ? error.message : String(error)
+    }
+    if (saved && saved.index.status !== "cleanup") {
+      suspicious ??= "No verified cleanup journal"
+    }
+    const retriesUsed = saved?.index.cleanupRetries ?? 0
+    const remainingFiles = [
+      ...(planExists ? [planPath] : []),
+      ...(indexExists ? [indexPath] : []),
+    ]
+    return {
+      planExists,
+      indexExists,
+      planPath,
+      indexPath,
+      remainingFiles,
+      retriesUsed,
+      retriesRemaining: Math.max(0, MAX_CLEANUP_RETRIES - retriesUsed),
+      lastError: saved?.index.cleanupError ?? null,
+      suspicious,
+    }
+  }
+
+  private assertExpectedCleanupJournal(
+    name: string,
+    expected?: { indexHash?: string; planHash?: string; sessionID?: string },
+  ): { index: Index; hash: string } {
+    let saved: { index: Index; hash: string } | undefined
+    try {
+      saved = this.readIndex(name)
+    } catch (error) {
+      if (expected) {
+        const detail = error instanceof Error ? error.message : String(error)
+        throw new CleanupJournalError(`Cleanup journal changed or became unreadable (${detail}); cleanup stopped`)
+      }
+      throw error
+    }
+    if (saved?.index.status !== "cleanup") {
+      if (expected) {
+        throw new CleanupJournalError("Cleanup journal was removed or replaced; cleanup stopped")
+      }
+      throw new Error("No verified cleanup to recover")
+    }
+    if (expected?.indexHash && saved.hash !== expected.indexHash) {
+      throw new CleanupJournalError("Cleanup journal changed unexpectedly; cleanup stopped")
+    }
+    if (expected?.planHash && saved.index.planHash !== expected.planHash) {
+      throw new CleanupJournalError("Cleanup journal does not match this plan; cleanup stopped")
+    }
+    if (expected?.sessionID && saved.index.lastSessionID !== expected.sessionID) {
+      throw new CleanupJournalError("Cleanup journal belongs to a different session; cleanup stopped")
+    }
+    return saved
+  }
+
+  cleanup(name: string, expected?: { indexHash?: string; planHash?: string; sessionID?: string }) {
+    const saved = this.assertExpectedCleanupJournal(name, expected)
     const path = this.planPath(name)
     const planDirectory = this.directory(this.plans)
     const original = optional(() => readRegular(path))
@@ -357,5 +659,51 @@ export class Store {
     // The verified index is the recovery journal until the plan deletion is durable.
     unlinkFrom(this.directory(this.indexes), basename(this.indexPath(name)), saved.hash)
     syncDirectory(this.indexes)
+  }
+
+  // Callers hold the plan lock. Increments retry counter before attempting deletion.
+  retryCleanup(name: string, expected?: { indexHash?: string; planHash?: string; sessionID?: string }) {
+    const saved = this.assertExpectedCleanupJournal(name, expected)
+    if (saved.index.cleanupRetries >= MAX_CLEANUP_RETRIES) {
+      throw new Error(`Cleanup retry limit (${MAX_CLEANUP_RETRIES}) reached; remove remaining files manually after verifying them.`)
+    }
+    const planDirectory = this.directory(this.plans)
+    const path = this.planPath(name)
+    const original = optional(() => readRegular(path))
+    if (original && hash(original) !== saved.index.planHash) {
+      throw new Error("Plan changed; cleanup stopped")
+    }
+    const next: Index = {
+      ...saved.index,
+      version: 2,
+      cleanupRetries: saved.index.cleanupRetries + 1,
+    }
+    const savedHash = this.save(name, next)
+    try {
+      const refreshed = this.assertExpectedCleanupJournal(name, {
+        indexHash: savedHash,
+        planHash: saved.index.planHash,
+        sessionID: saved.index.lastSessionID,
+      })
+      if (original) {
+        unlinkFrom(planDirectory, name, refreshed.index.planHash)
+      }
+      syncDirectory(planDirectory)
+      unlinkFrom(this.directory(this.indexes), basename(this.indexPath(name)), refreshed.hash)
+      syncDirectory(this.indexes)
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error)
+      if (!(error instanceof CleanupJournalError)) {
+        try {
+          const current = this.readIndex(name)
+          if (current?.index.status === "cleanup" && current.hash === savedHash) {
+            this.save(name, { ...current.index, version: 2, cleanupError: msg })
+          }
+        } catch {
+          // Ignore secondary write failure if index directory became unsafe.
+        }
+      }
+      throw error
+    }
   }
 }

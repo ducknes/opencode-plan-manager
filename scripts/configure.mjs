@@ -16,7 +16,7 @@ const config = resolve(process.env.XDG_CONFIG_HOME || join(homedir(), ".config")
 const plugins = join(config, "local-plugins")
 const target = join(plugins, "plan-manager")
 const manifestName = ".local-plan-manager.json"
-const files = ["package.json", ...["server", "tui", "rpc", "store", "workflow"].map((part) => `dist/${part}.js`)]
+const files = ["package.json", ...["server", "tui", "rpc", "store", "workflow", "plan-view"].map((part) => `dist/${part}.js`)]
 const format = { formattingOptions: { insertSpaces: true, tabSize: 2 } }
 const hash = (value) => createHash("sha256").update(value).digest("hex")
 

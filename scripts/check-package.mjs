@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process"
 const [{ files }] = JSON.parse(execFileSync(process.execPath, [
   process.env.npm_execpath, "pack", "--dry-run", "--json", "--ignore-scripts",
 ], { encoding: "utf8" }))
-const modules = ["rpc", "server", "store", "tui", "workflow"]
+const modules = ["gui", "plan-view", "rpc", "server", "store", "tui", "workflow"]
 assert.deepEqual(files.map(({ path }) => path).sort(), [
   "CHANGELOG.md", "CONTRIBUTING.md", "LICENSE", "README.md", "README.ru.md",
   "assets/plan-picker.png", "install.sh", "package.json",

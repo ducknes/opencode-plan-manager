@@ -4,7 +4,7 @@ import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSyn
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test, type TestContext } from "node:test"
-import { Store, assertCheckout, checkout, progress } from "../src/store.ts"
+import { Store, assertCheckout, checkout, hash as createHashForPath, progress } from "../src/store.ts"
 import { checked, finalVerified, initialize, nativeTodos, resume, updateTodos } from "../src/workflow.ts"
 
 const name = "deploy.md"
@@ -72,9 +72,67 @@ test("index replacement is atomic, preserves old file descriptors and rejects in
   store.save(name, { ...index, status: "paused", activeSessionID: null })
   assert.equal(JSON.parse(readFileSync(copy, "utf8")).status, "running")
   assert.equal(store.load(name)?.status, "paused")
-  assert.throws(() => store.save(name, { ...index, version: 2 as 1 }), /schema/)
+  assert.throws(() => store.save(name, { ...index, version: 3 as 2 }), /schema/)
   assert.equal(store.load(name)?.status, "paused")
   assert.ok(readdirSync(store.indexes).every((entry) => !entry.endsWith(".tmp")))
+})
+
+test("reads v1 indexes without rewriting, upgrades atomically on next save, and rejects corrupt data", (t) => {
+  const { store, index } = fixture(t)
+  const v1Base = {
+    project: index.project,
+    worktree: index.worktree,
+    branch: index.branch,
+    version: 1,
+    planPath: index.planPath,
+    planHash: index.planHash,
+    createdAt: index.createdAt,
+    updatedAt: index.updatedAt,
+    lastSessionID: "legacy-session",
+    tasks: index.tasks,
+    verification: index.verification,
+    blockers: [],
+    revalidateTaskID: null,
+  }
+  mkdirSync(store.indexes, { recursive: true })
+  const indexFile = join(store.indexes, `plan-manager-${createHashForPath(index.planPath)}.json`)
+
+  for (const status of ["running", "paused", "cleanup", "completed"] as const) {
+    const doneIndex = status === "cleanup" || status === "completed" ? complete(index) : index
+    const raw = JSON.stringify({
+      ...v1Base,
+      status,
+      activeSessionID: status === "running" ? "legacy-session" : null,
+      tasks: doneIndex.tasks,
+      verification: doneIndex.verification,
+    }, null, 2)
+    writeFileSync(indexFile, raw)
+    const loaded = store.load(name)!
+    assert.equal(loaded.version, 1)
+    assert.equal(loaded.status, status)
+    assert.equal(loaded.stopReason, null)
+    assert.equal(loaded.cleanupRetries, 0)
+    // Reading v1 must not rewrite the file on disk
+    assert.equal(readFileSync(indexFile, "utf8"), raw)
+  }
+
+  // Next save atomically upgrades v1 to v2 while preserving progress
+  const pausedV1 = JSON.stringify({ ...v1Base, status: "paused", activeSessionID: null }, null, 2)
+  writeFileSync(indexFile, pausedV1)
+  const loadedPaused = store.load(name)!
+  store.save(name, { ...loadedPaused, stopReason: "explicit_pause", stopDetail: "Paused" })
+  const upgraded = JSON.parse(readFileSync(indexFile, "utf8"))
+  assert.equal(upgraded.version, 2)
+  assert.equal(upgraded.status, "paused")
+  assert.equal(upgraded.stopReason, "explicit_pause")
+  assert.equal(upgraded.lastSessionID, "legacy-session")
+
+  // Corrupt v2 combinations are rejected without clobbering saved progress
+  assert.throws(() => store.save(name, { ...loadedPaused, version: 2, status: "awaiting_input", stopReason: null }), /schema/)
+  assert.throws(() => store.save(name, { ...loadedPaused, version: 2, status: "running", activeSessionID: null }), /schema/)
+  assert.throws(() => store.save(name, { ...loadedPaused, version: 2, status: "paused", cleanupRetries: 1 }), /schema/)
+  assert.equal(store.load(name)?.status, "paused")
+  assert.equal(store.load(name)?.stopReason, "explicit_pause")
 })
 
 test("resume preserves completed tasks and demands fresh verification on the interrupted task", (t) => {
@@ -218,4 +276,78 @@ test("cleanup rejects a replaced storage directory and a symlinked index", (t) =
   assert.throws(() => store.cleanup(name), /ELOOP/)
   assert.ok(existsSync(join(store.plans, name)))
   assert.ok(existsSync(outside))
+})
+
+test("retryCleanup persists retry count up to 3, handles partial deletion, and refuses tampered or unsafe targets", (t) => {
+  const { root, store, index } = fixture(t)
+  const verified = complete(index)
+  store.save(name, { ...verified, status: "cleanup", activeSessionID: null })
+
+  // Partial deletion: Markdown already removed, retryCleanup succeeds and consumes 1 retry cleanly
+  unlinkSync(join(store.plans, name))
+  const beforePartial = store.inspectCleanup(name)
+  assert.equal(beforePartial.planExists, false)
+  assert.equal(beforePartial.indexExists, true)
+  assert.equal(beforePartial.retriesRemaining, 3)
+  store.retryCleanup(name)
+  assert.equal(store.load(name), undefined)
+
+  // Exhausting 3 retries: simulate failure via read-only plans directory (or replaced plan)
+  writeFileSync(join(store.plans, name), "# Complete plan\n\nDo one.\nDo two.\n")
+  const refreshedPlan = store.readPlan(name)
+  const done2 = complete(initialize([...initial], refreshedPlan, checkout(root), "session-r"))
+  store.save(name, { ...done2, status: "cleanup", activeSessionID: null })
+
+  // Tampered plan does NOT increment retry counter
+  const origContent = readFileSync(join(store.plans, name), "utf8")
+  writeFileSync(join(store.plans, name), "# Tampered\n")
+  assert.throws(() => store.retryCleanup(name), /Plan changed/)
+  assert.equal(store.load(name)?.cleanupRetries, 0)
+  assert.ok(store.inspectCleanup(name).suspicious)
+
+  // Restore original and verify counter persists and stops at 3
+  writeFileSync(join(store.plans, name), origContent)
+  store.save(name, { ...done2, status: "cleanup", activeSessionID: null, cleanupRetries: 3 })
+  assert.throws(() => store.retryCleanup(name), /retry limit/)
+  assert.equal(store.inspectCleanup(name).retriesRemaining, 0)
+})
+
+test("cleanup refuses to delete files when the journal was substituted with another run's cleanup journal", (t) => {
+  const { root, store, index } = fixture(t)
+  const verified1 = complete(index)
+  const hash1 = store.save(name, { ...verified1, status: "cleanup", activeSessionID: null })
+
+  // Substitute both the Markdown and the index with another run's valid cleanup journal
+  writeFileSync(join(store.plans, name), "# Another run's plan\n\nDifferent content.\n")
+  const plan2 = store.readPlan(name)
+  const verified2 = complete(initialize([...initial], plan2, checkout(root), "session-other"))
+  store.save(name, { ...verified2, status: "cleanup", activeSessionID: null })
+
+  assert.throws(
+    () => store.cleanup(name, { indexHash: hash1, planHash: verified1.planHash, sessionID: verified1.lastSessionID }),
+    /Cleanup journal changed unexpectedly/,
+  )
+  // Both files belonging to the other run must remain untouched
+  assert.ok(existsSync(join(store.plans, name)))
+  assert.equal(store.load(name)?.lastSessionID, "session-other")
+})
+
+test("regression (round 2 P1 #5): writeOwner, readOwner, and lock refuse hard-linked lock files without truncating target", async (t) => {
+  const { root, store } = fixture(t)
+  const victim = join(root, "victim.txt")
+  writeFileSync(victim, "precious-content\n")
+
+  // Acquire and release once to discover the exact .lock path, then replace it with a hard link to victim
+  const release = await store.lock(name)
+  await release()
+  const lockFile = readdirSync(store.indexes).find((entry) => entry.endsWith(".lock"))!
+  const lockPath = join(store.indexes, lockFile)
+  unlinkSync(lockPath)
+  linkSync(victim, lockPath)
+
+  assert.throws(() => store.writeOwner(name, "ses_attacker"), /Unsafe lock/)
+  assert.throws(() => store.readOwner(name), /Unsafe lock/)
+  await assert.rejects(() => store.lock(name), /Unsafe lock/)
+  // Victim file MUST NOT have been truncated or modified
+  assert.equal(readFileSync(victim, "utf8"), "precious-content\n")
 })

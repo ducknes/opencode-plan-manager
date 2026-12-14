@@ -1,11 +1,32 @@
 import { Plugin } from "@opencode/plugin/tui"
-import { Plans, type PlanRow } from "./rpc.ts"
-import { progress, record } from "./store.ts"
+import { type CleanupResult, type OutcomeEvent, Plans, type PlanRow, type StartResult } from "./rpc.ts"
+import { details, earlyPauseDetails, summary } from "./plan-view.ts"
+import { record } from "./store.ts"
 
-function summary(row: PlanRow) {
-  const { done, total, percent } = progress(row.index)
-  const status = row.error ? "index error" : row.index?.status ?? "new"
-  return `${status} · ${done}/${total} · ${percent}%`
+function formatRemaining(files?: string[]) {
+  return files?.length ? `Remaining files:\n${files.map((file) => `- ${file}`).join("\n")}` : ""
+}
+
+function cleanupPromptMessage(info: {
+  message: string
+  warning?: string
+  retriesRemaining?: number
+  remainingFiles?: string[]
+  suspicious?: string
+}) {
+  const parts = [info.message]
+  if (info.warning) parts.push(`Cleanup error: ${info.warning}`)
+  if (info.suspicious) {
+    parts.push(`Safety warning: ${info.suspicious}`)
+    parts.push("Inspect the files manually before deleting anything; do not blindly remove unexpected files.")
+  } else if ((info.retriesRemaining ?? 0) > 0) {
+    parts.push(`Retries remaining: ${info.retriesRemaining}`)
+  } else {
+    parts.push("Retry limit reached. Verify the remaining files and remove them manually if appropriate.")
+  }
+  const files = formatRemaining(info.remainingFiles)
+  if (files) parts.push(files)
+  return parts.join("\n\n")
 }
 
 export default Plugin.define({
@@ -15,10 +36,55 @@ export default Plugin.define({
     const options = () => ({ location: context.location ?? context.data.location.default() })
     const toast = (message: string, variant: "info" | "success" | "warning" | "error" = "info") =>
       context.ui.toast.show({ title: "Plan Manager", message, variant })
+
+    async function handlePendingCleanup(name: string, info: {
+      message: string
+      warning?: string
+      retriesRemaining?: number
+      remainingFiles?: string[]
+      suspicious?: string
+    }) {
+      const description = cleanupPromptMessage(info)
+      if (info.suspicious || (info.retriesRemaining ?? 0) <= 0) {
+        await context.ui.dialog.alert({ title: `${name} · Cleanup`, message: description })
+        return
+      }
+      const retry = await context.ui.dialog.confirm({
+        title: `${name} · Cleanup`,
+        message: `${description}\n\nRetry cleanup now?`,
+      })
+      if (!retry) return
+      const result = await client.cleanup({ name }, options()) as CleanupResult
+      if (result.cleaned) {
+        toast(`${name}: ${result.message}`, "success")
+        return
+      }
+      await context.ui.dialog.alert({
+        title: `${name} · Cleanup`,
+        message: cleanupPromptMessage({
+          message: result.message,
+          retriesRemaining: result.retriesRemaining,
+          remainingFiles: result.remainingFiles,
+          suspicious: result.suspicious,
+        }),
+      })
+    }
+
     const unsubscribe = client.events.on("outcome", (event) => {
-      const data = event.data as { name: string; message: string; success: boolean }
+      const data = event.data as OutcomeEvent
       if (event.location?.directory !== options().location.directory) return
       toast(`${data.name}: ${data.message}`, data.success ? "success" : "warning")
+      if (data.cleanupWarning) {
+        void handlePendingCleanup(data.name, {
+          message: "Implementation succeeded and Build is ready, but cleanup needs attention.",
+          warning: data.cleanupWarning,
+          retriesRemaining: data.cleanupRetriesRemaining,
+          remainingFiles: data.remainingFiles,
+          suspicious: data.suspicious,
+        }).catch((error) => {
+          toast(record(error) && typeof error.message === "string" ? error.message : String(error), "error")
+        })
+      }
     })
     let busy = false
     function command(name: string, title: string, run: () => Promise<void>) {
@@ -40,7 +106,7 @@ export default Plugin.define({
 
     async function select(title: string, mode: "start" | "browse" | "status") {
       const response = await client.list({}, options()) as { plans: PlanRow[] }
-      const plans = response.plans.filter((row) => mode !== "status" || row.index || row.error)
+      const plans = response.plans.filter((row) => mode !== "status" || row.index || row.earlyPause || row.error)
       if (!plans.length) {
         await context.ui.dialog.alert({ title, message: mode === "status" ? "No implementations saved." : "No Markdown plans saved." })
         return
@@ -50,7 +116,11 @@ export default Plugin.define({
         options: plans.map((row) => ({
           title: row.name.slice(0, -3),
           value: row.name,
-          description: [summary(row), row.index?.project, row.index?.branch].filter(Boolean).join(" · "),
+          description: [
+            summary(row),
+            row.index?.project ?? row.earlyPause?.project,
+            row.index?.branch ?? row.earlyPause?.branch,
+          ].filter(Boolean).join(" · "),
         })),
         search: (query, items) => items.filter((item) =>
           `${item.title} ${item.description}`.toLowerCase().includes(query.trim().toLowerCase())),
@@ -67,32 +137,31 @@ export default Plugin.define({
         const result = await client.start({
           name: row.name,
           ...(current ? { model: { providerID: current.providerID, id: current.modelID, variant: current.variant } } : {}),
-        }, options()) as { sessionID?: string; message: string }
+        }, options()) as StartResult
+        if (result.cleanupPending) {
+          await handlePendingCleanup(row.name, {
+            message: result.message,
+            warning: result.cleanupError,
+            retriesRemaining: result.retriesRemaining,
+            remainingFiles: result.remainingFiles,
+            suspicious: result.suspicious,
+          })
+          return
+        }
         if (result.sessionID) context.ui.router.navigate({ type: "session", sessionID: result.sessionID })
         toast(result.message)
         return
       }
-      const index = row.index
-      if (!index) {
+      const lines = row.index ? details(row.index) : row.earlyPause ? earlyPauseDetails(row.earlyPause) : undefined
+      if (!lines) {
         await context.ui.dialog.alert({ title: row.name, message: summary(row) })
         return
       }
-      const details = [
-        `Project: ${index.project}`,
-        `Worktree: ${index.worktree}`,
-        `Branch: ${index.branch ?? "—"}`,
-        `Session: ${index.activeSessionID ?? index.lastSessionID}`,
-        ...index.tasks.map((task) => `${task.id} [${task.priority}] ${task.status}: ${task.description}`),
-        ...index.blockers.map((blocker) => `Blocker: ${blocker}`),
-        ...index.verification.map((check) =>
-          `${check.scope} ${check.exitCode === 0 ? "passed" : check.exitCode === null ? "unverified" :
-            `failed (${check.exitCode})`}: ${check.command}\nDirectory: ${check.directory}`),
-      ]
       const detail = await context.ui.dialog.select({
         title: `${row.name.slice(0, -3)} · ${summary(row)}`,
-        options: details.map((line, offset) => ({ title: line.replaceAll("\n", " "), value: offset })),
+        options: lines.map((line, offset) => ({ title: line.replaceAll("\n", " "), value: offset })),
       })
-      if (detail !== undefined) await context.ui.dialog.alert({ title: row.name, message: details[detail] })
+      if (detail !== undefined) await context.ui.dialog.alert({ title: row.name, message: lines[detail] })
     }
 
     context.keymap.layer(() => ({
